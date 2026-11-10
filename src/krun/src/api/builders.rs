@@ -13,6 +13,7 @@ pub use vmm::resources::{
     HostMemoryPolicy, MemoryPlacementResult, NumaDistance, NumaNodeConfig, NumaTopology,
     PlacementReport, VcpuPlacementResult,
 };
+pub use vmm::vmm_config::external_kernel::KernelFormat;
 pub use vmm::vmm_config::machine_config::HostCpuId;
 
 pub(crate) type PlacementObserver = Box<dyn FnOnce(&PlacementReport) + Send + 'static>;
@@ -158,6 +159,7 @@ pub(crate) enum VsockRoute {
 pub struct KernelBuilder {
     pub(crate) cmdline: Option<String>,
     pub(crate) krunfw_path: Option<PathBuf>,
+    pub(crate) kernel: Option<(PathBuf, KernelFormat)>,
     pub(crate) initramfs_path: Option<PathBuf>,
     pub(crate) init_path: Option<String>,
 }
@@ -913,6 +915,18 @@ impl KernelBuilder {
     /// path to one of them here.
     pub fn krunfw_path(mut self, path: impl AsRef<Path>) -> Self {
         self.krunfw_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Boot a kernel image file instead of the kernel from `libkrunfw`.
+    ///
+    /// `format` selects the loader: `Elf`, `ImageBz2`, `ImageGz` or `ImageZstd`
+    /// on x86_64, `Raw` or `PeGz` on aarch64 and riscv64. An
+    /// [`initramfs_path`](Self::initramfs_path) is loaded with it. This cannot
+    /// be combined with [`krunfw_path`](Self::krunfw_path), and is not supported
+    /// with the `tee` feature or on x86_64 Windows.
+    pub fn kernel(mut self, path: impl AsRef<Path>, format: KernelFormat) -> Self {
+        self.kernel = Some((path.as_ref().to_path_buf(), format));
         self
     }
 
