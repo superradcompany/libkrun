@@ -214,7 +214,7 @@ pub fn arch_memory_regions(
         ram_last_addr,
         shm_start_addr,
         page_size,
-        initrd_addr: ram_last_addr - initrd_size,
+        initrd_addr: ram_last_addr.saturating_sub(initrd_size),
         firmware_addr,
     };
     (info, regions)
@@ -571,6 +571,13 @@ mod tests {
             regions[1].0
         );
         assert_eq!(GuestAddress(1u64 << 32), regions[2].0);
+    }
+
+    #[test]
+    #[cfg(not(feature = "tee"))]
+    fn initrd_larger_than_ram_does_not_overflow() {
+        let (info, _) = arch_memory_regions(128 << 20, None, 0, 1 << 30, None);
+        assert_eq!(info.initrd_addr, 0);
     }
 
     #[test]
