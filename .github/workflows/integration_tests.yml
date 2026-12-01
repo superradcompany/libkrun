@@ -48,11 +48,8 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends build-essential patchelf pkg-config net-tools
       
       - name: Install libkrunfw
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG=$(gh api repos/containers/libkrunfw/releases/latest --jq '.tag_name')
-          curl -fL -o /tmp/libkrunfw-x86_64.tgz "https://github.com/containers/libkrunfw/releases/download/$TAG/libkrunfw-x86_64.tgz"
+          curl -fL -o /tmp/libkrunfw-x86_64.tgz "https://github.com/libkrun/libkrunfw/releases/download/v5.6.4/libkrunfw-x86_64.tgz"
           mkdir tmp
           tar xf /tmp/libkrunfw-x86_64.tgz -C tmp
           sudo mv tmp/lib/x86_64-linux-gnu/* /lib/x86_64-linux-gnu
