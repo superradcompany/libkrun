@@ -747,9 +747,9 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "libc"
-version = "0.2.172"
+version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d750af042f7ef4f724306de029d18836c26c1765a54a6a3f094cbd23a7267ffa"
+checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
 name = "libkrun"
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "crossbeam-channel",
  "kvm-bindings",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_arch"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -954,11 +954,11 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_arch_gen"
-version = "0.1.46"
+version = "0.1.47"
 
 [[package]]
 name = "msb_krun_aws_nitro"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "libc",
  "log",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_cpuid"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_devices"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "bincode",
  "bitflags 1.3.2",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_display"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "bindgen 0.72.0",
  "bitflags 2.10.0",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_hvf"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "crossbeam-channel",
  "libloading",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_input"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "bindgen 0.72.0",
  "bitflags 2.10.0",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_kernel"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "msb-vm-memory",
  "msb_krun_utils",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_polly"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "libc",
  "msb_krun_utils",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_rutabaga_gfx"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -1083,14 +1083,14 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_smbios"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "msb-vm-memory",
 ]
 
 [[package]]
 name = "msb_krun_utils"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_vmm"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "bincode",
  "bitfield",
