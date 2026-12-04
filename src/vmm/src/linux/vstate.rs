@@ -1212,24 +1212,39 @@ fn bitmap_to_ranges(
     let page_count = region_size.div_ceil(page_size);
     let mut run_start = None;
 
-    for page in 0..=page_count {
-        let dirty = page < page_count
-            && bitmap
-                .get((page / 64) as usize)
-                .is_some_and(|word| word & (1_u64 << (page % 64)) != 0);
-        match (run_start, dirty) {
-            (None, true) => run_start = Some(page),
-            (Some(start), false) => {
-                let start_offset = start * page_size;
-                let end_offset = (page * page_size).min(region_size);
-                ranges.push(
-                    GuestMemoryRange::new(guest_addr + start_offset, end_offset - start_offset)
-                        .expect("KVM dirty bitmap describes a registered memory region"),
-                );
-                run_start = None;
+    for (index, &word) in bitmap
+        .iter()
+        .take(page_count.div_ceil(64) as usize)
+        .enumerate()
+    {
+        let first_page = index as u64 * 64;
+        for bit in 0..(page_count - first_page).min(64) {
+            let page = first_page + bit;
+            let dirty = word & (1_u64 << bit) != 0;
+            match (run_start, dirty) {
+                (None, true) => run_start = Some(page),
+                (Some(start), false) => {
+                    let start_offset = start * page_size;
+                    let end_offset = page * page_size;
+                    ranges.push(
+                        GuestMemoryRange::new(guest_addr + start_offset, end_offset - start_offset)
+                            .expect("KVM dirty bitmap describes a registered memory region"),
+                    );
+                    run_start = None;
+                }
+                _ => {}
             }
-            _ => {}
         }
+    }
+
+    if let Some(start) = run_start {
+        let start_offset = start * page_size;
+        let end_page = page_count.min(bitmap.len() as u64 * 64);
+        let end_offset = (end_page * page_size).min(region_size);
+        ranges.push(
+            GuestMemoryRange::new(guest_addr + start_offset, end_offset - start_offset)
+                .expect("KVM dirty bitmap describes a registered memory region"),
+        );
     }
 }
 
@@ -2862,6 +2877,40 @@ mod tests {
     use devices::legacy::KvmIoapic;
 
     use utils::signal::validate_signal_num;
+
+    #[test]
+    fn dirty_bitmap_ranges_merge_across_words_and_clip_the_tail() {
+        const PAGE: u64 = 4096;
+        const BASE: u64 = 0x1000_0000;
+        let mut ranges = vec![GuestMemoryRange::new(0, PAGE).unwrap()];
+
+        bitmap_to_ranges(
+            BASE,
+            128 * PAGE + 17,
+            PAGE,
+            &[1 << 63, 0b11, u64::MAX, u64::MAX],
+            &mut ranges,
+        );
+
+        assert_eq!(
+            ranges,
+            [
+                GuestMemoryRange::new(0, PAGE).unwrap(),
+                GuestMemoryRange::new(BASE + 63 * PAGE, 3 * PAGE).unwrap(),
+                GuestMemoryRange::new(BASE + 128 * PAGE, 17).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dirty_bitmap_ranges_treat_missing_words_as_clean() {
+        const PAGE: u64 = 4096;
+        let mut ranges = Vec::new();
+
+        bitmap_to_ranges(0, 130 * PAGE, PAGE, &[1 << 63], &mut ranges);
+
+        assert_eq!(ranges, [GuestMemoryRange::new(63 * PAGE, PAGE).unwrap()]);
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
