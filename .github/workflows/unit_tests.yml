@@ -34,6 +34,9 @@ jobs:
       - name: Virtio-net rate-limit tests
         run: cargo test --locked -p msb_krun_devices --features net virtio::net
 
+      - name: x86_64 initrd placement test
+        run: cargo test --locked -p msb_krun_arch --lib initrd_stays_in_low_ram_when_memory_crosses_mmio_gap
+
       - name: Network builder rate-limit tests
         run: cargo test --locked -p msb_krun --features net network_rate_limiters
 
