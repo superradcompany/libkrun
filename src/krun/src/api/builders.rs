@@ -305,6 +305,8 @@ pub struct ConsoleBuilder {
     pub(crate) output: Option<PathBuf>,
     pub(crate) ports: Vec<PortConfig>,
     pub(crate) disable_implicit: bool,
+    #[cfg(not(target_os = "windows"))]
+    pub(crate) serials: Vec<(RawFd, RawFd)>,
     #[cfg(feature = "snd")]
     pub(crate) sound: bool,
     #[cfg(feature = "gpu")]
@@ -1233,6 +1235,17 @@ impl ConsoleBuilder {
             tty_fd,
             queue_size: DEFAULT_QUEUE_SIZE,
         });
+        self
+    }
+
+    /// Add a legacy serial port (16550 UART).
+    ///
+    /// The guest writes to `output_fd` and reads from `input_fd`; `-1` leaves a side unconnected.
+    /// The VMM takes ownership of both descriptors and closes them.
+    /// On x86_64 the calls give COM1 to COM4, after the port of a firmware or `efi` boot if any.
+    #[cfg(not(target_os = "windows"))]
+    pub fn serial(mut self, input_fd: RawFd, output_fd: RawFd) -> Self {
+        self.serials.push((input_fd, output_fd));
         self
     }
 

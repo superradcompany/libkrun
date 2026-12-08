@@ -1529,11 +1529,11 @@ pub fn build_microvm_paused(
 
     #[cfg(not(target_os = "windows"))]
     for s in &vm_resources.serial_consoles {
-        let input = unsafe { BorrowedFd::borrow_raw(s.input_fd) };
-        if input.is_terminal() {
-            serial_ttys.push(input);
-        }
         let input: Option<Box<dyn devices::legacy::ReadableFd + Send>> = if s.input_fd >= 0 {
+            let fd = unsafe { BorrowedFd::borrow_raw(s.input_fd) };
+            if fd.is_terminal() {
+                serial_ttys.push(fd);
+            }
             Some(Box::new(unsafe { File::from_raw_fd(s.input_fd) }))
         } else {
             None
