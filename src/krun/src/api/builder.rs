@@ -986,6 +986,11 @@ fn map_vm_config_error(machine: &MachineBuilder, err: VmConfigError) -> Error {
 
 fn external_kernel(kernel: &KernelBuilder) -> Result<Option<ExternalKernel>> {
     let Some((path, format)) = &kernel.kernel else {
+        if kernel.pvh_boot {
+            return Err(Error::Config(ConfigError::Kernel(
+                "PVH boot requires an external x86_64 kernel".to_string(),
+            )));
+        }
         return Ok(None);
     };
     if cfg!(feature = "tee") {
@@ -996,6 +1001,20 @@ fn external_kernel(kernel: &KernelBuilder) -> Result<Option<ExternalKernel>> {
     if kernel.krunfw_path.is_some() {
         return Err(Error::Config(ConfigError::Kernel(
             "an external kernel cannot be combined with krunfw_path".to_string(),
+        )));
+    }
+    if kernel.pvh_boot
+        && (!cfg!(all(target_arch = "x86_64", target_os = "linux"))
+            || !matches!(
+                format,
+                KernelFormat::Elf
+                    | KernelFormat::ImageBz2
+                    | KernelFormat::ImageGz
+                    | KernelFormat::ImageZstd
+            ))
+    {
+        return Err(Error::Config(ConfigError::Kernel(
+            "PVH boot requires an ELF kernel on x86_64".to_string(),
         )));
     }
     // load_external_kernel() reaches unreachable!() on a raw x86_64 image.
@@ -1011,6 +1030,7 @@ fn external_kernel(kernel: &KernelBuilder) -> Result<Option<ExternalKernel>> {
     Ok(Some(ExternalKernel {
         path: path.clone(),
         format: format.clone(),
+        pvh_boot: kernel.pvh_boot,
         initramfs_path: kernel.initramfs_path.clone(),
         initramfs_size,
         // `None` keeps the command line that `Vm` builds.
@@ -2018,9 +2038,24 @@ mod tests {
 
         assert_eq!(external.path, std::path::PathBuf::from("vmlinux"));
         assert!(matches!(external.format, KernelFormat::Elf));
+        assert!(!external.pvh_boot);
         assert_eq!(external.initramfs_path, Some(initramfs));
         assert_eq!(external.initramfs_size, 42);
         assert!(external.cmdline.is_none());
+    }
+
+    #[cfg(all(not(feature = "tee"), target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn external_kernel_enables_pvh_only_when_requested() {
+        let kernel = KernelBuilder::new()
+            .kernel("vmlinux", KernelFormat::Elf)
+            .pvh_boot(true);
+
+        let external = external_kernel(&kernel)
+            .unwrap()
+            .expect("an external kernel");
+
+        assert!(external.pvh_boot);
     }
 
     #[test]

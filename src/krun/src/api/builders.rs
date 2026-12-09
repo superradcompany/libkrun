@@ -160,6 +160,7 @@ pub struct KernelBuilder {
     pub(crate) cmdline: Option<String>,
     pub(crate) krunfw_path: Option<PathBuf>,
     pub(crate) kernel: Option<(PathBuf, KernelFormat)>,
+    pub(crate) pvh_boot: bool,
     pub(crate) initramfs_path: Option<PathBuf>,
     pub(crate) init_path: Option<String>,
 }
@@ -927,6 +928,15 @@ impl KernelBuilder {
     /// with the `tee` feature or on x86_64 Windows.
     pub fn kernel(mut self, path: impl AsRef<Path>, format: KernelFormat) -> Self {
         self.kernel = Some((path.as_ref().to_path_buf(), format));
+        self
+    }
+
+    /// Request the x86_64 PVH boot protocol for an external ELF kernel.
+    ///
+    /// Off by default. A kernel with a Xen PVH entry note then starts through PVH; one without it
+    /// keeps the Linux 64-bit entry.
+    pub fn pvh_boot(mut self, enabled: bool) -> Self {
+        self.pvh_boot = enabled;
         self
     }
 

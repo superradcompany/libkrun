@@ -324,6 +324,8 @@ pub enum ElfLoadError {
     InvalidProgramHeaderSize(u16),
     InvalidProgramHeaderOffset,
     ProgramHeaderOutOfBounds,
+    MalformedPvhNote,
+    DuplicatePvhEntryNote,
     SegmentOutOfBounds,
     SegmentAddressOverflow,
     GuestWrite(vm_memory::GuestMemoryError),
@@ -344,6 +346,8 @@ impl Display for ElfLoadError {
             }
             InvalidProgramHeaderOffset => write!(f, "invalid ELF program-header offset"),
             ProgramHeaderOutOfBounds => write!(f, "ELF program-header table is out of bounds"),
+            MalformedPvhNote => write!(f, "malformed Xen PVH ELF note"),
+            DuplicatePvhEntryNote => write!(f, "ELF contains multiple Xen PVH entry notes"),
             SegmentOutOfBounds => write!(f, "ELF load segment is out of bounds"),
             SegmentAddressOverflow => write!(f, "ELF load segment guest address overflows"),
             GuestWrite(ref err) => write!(f, "failed to write ELF segment to guest memory: {err}"),
@@ -1679,6 +1683,7 @@ pub fn build_microvm_paused(
             &pio_device_manager.io_bus,
             &exit_evt,
             kernel_boot,
+            payload_config.pvh,
             vm_resources.metrics.clone(),
             #[cfg(feature = "tee")]
             _sender,
@@ -2139,6 +2144,7 @@ pub fn build_microvm_paused(
             &intc,
             &payload_config.initrd_config,
             &vm_resources.smbios_oem_strings,
+            payload_config.pvh,
         )
         .map_err(StartMicrovmError::Internal)?;
     }
@@ -2282,12 +2288,14 @@ impl BootTrace {
 fn load_elf64_kernel(
     guest_mem: &GuestMemoryMmap,
     kernel_data: &[u8],
-) -> std::result::Result<GuestAddress, ElfLoadError> {
+    enable_pvh: bool,
+) -> std::result::Result<(GuestAddress, bool), ElfLoadError> {
     const ELF_HEADER_SIZE: usize = 64;
     const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const PT_LOAD: u32 = 1;
+    const PT_NOTE: u32 = 4;
     const ELF64_PHDR_SIZE: u16 = 56;
 
     if kernel_data.len() < ELF_HEADER_SIZE {
@@ -2307,6 +2315,7 @@ fn load_elf64_kernel(
     let phoff = read_elf_u64(kernel_data, 32)? as usize;
     let phentsize = read_elf_u16(kernel_data, 54)?;
     let phnum = read_elf_u16(kernel_data, 56)? as usize;
+    let mut pvh_entry = None;
 
     if phentsize != ELF64_PHDR_SIZE {
         return Err(ElfLoadError::InvalidProgramHeaderSize(phentsize));
@@ -2330,6 +2339,21 @@ fn load_elf64_kernel(
         }
 
         let p_type = read_elf_u32(kernel_data, phdr_offset)?;
+        if enable_pvh && p_type == PT_NOTE {
+            let note_offset = read_elf_u64(kernel_data, phdr_offset + 8)? as usize;
+            let note_size = read_elf_u64(kernel_data, phdr_offset + 32)? as usize;
+            let note_end = note_offset
+                .checked_add(note_size)
+                .ok_or(ElfLoadError::MalformedPvhNote)?;
+            let note_data = kernel_data
+                .get(note_offset..note_end)
+                .ok_or(ElfLoadError::MalformedPvhNote)?;
+            if let Some(entry) = parse_pvh_entry_notes(note_data)? {
+                if pvh_entry.replace(entry).is_some() {
+                    return Err(ElfLoadError::DuplicatePvhEntryNote);
+                }
+            }
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -2383,7 +2407,72 @@ fn load_elf64_kernel(
         }
     }
 
-    Ok(GuestAddress(entry))
+    let uses_pvh = pvh_entry.is_some();
+    Ok((GuestAddress(pvh_entry.unwrap_or(entry)), uses_pvh))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+fn parse_pvh_entry_notes(note_data: &[u8]) -> std::result::Result<Option<u64>, ElfLoadError> {
+    const XEN_NOTE_NAME: &[u8] = b"Xen\0";
+    const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
+
+    fn aligned_note_size(size: usize) -> Option<usize> {
+        size.checked_add(3).map(|size| size & !3)
+    }
+
+    let mut offset = 0;
+    let mut pvh_entry = None;
+    while offset < note_data.len() {
+        let header_end = offset
+            .checked_add(12)
+            .ok_or(ElfLoadError::MalformedPvhNote)?;
+        if header_end > note_data.len() {
+            return Err(ElfLoadError::MalformedPvhNote);
+        }
+        let name_size =
+            read_elf_u32(note_data, offset).map_err(|_| ElfLoadError::MalformedPvhNote)? as usize;
+        let desc_size = read_elf_u32(note_data, offset + 4)
+            .map_err(|_| ElfLoadError::MalformedPvhNote)? as usize;
+        let note_type =
+            read_elf_u32(note_data, offset + 8).map_err(|_| ElfLoadError::MalformedPvhNote)?;
+        let aligned_name_size =
+            aligned_note_size(name_size).ok_or(ElfLoadError::MalformedPvhNote)?;
+        let desc_start = header_end
+            .checked_add(aligned_name_size)
+            .ok_or(ElfLoadError::MalformedPvhNote)?;
+        let aligned_desc_size =
+            aligned_note_size(desc_size).ok_or(ElfLoadError::MalformedPvhNote)?;
+        let note_end = desc_start
+            .checked_add(aligned_desc_size)
+            .ok_or(ElfLoadError::MalformedPvhNote)?;
+        if note_end > note_data.len() {
+            return Err(ElfLoadError::MalformedPvhNote);
+        }
+
+        let name_end = header_end
+            .checked_add(name_size)
+            .ok_or(ElfLoadError::MalformedPvhNote)?;
+        let name = &note_data[header_end..name_end];
+        if name == XEN_NOTE_NAME && note_type == XEN_ELFNOTE_PHYS32_ENTRY {
+            let entry = match desc_size {
+                4 => read_elf_u32(note_data, desc_start)
+                    .map(u64::from)
+                    .map_err(|_| ElfLoadError::MalformedPvhNote)?,
+                8 => read_elf_u64(note_data, desc_start)
+                    .map_err(|_| ElfLoadError::MalformedPvhNote)?,
+                _ => return Err(ElfLoadError::MalformedPvhNote),
+            };
+            if entry > u64::from(u32::MAX) {
+                return Err(ElfLoadError::MalformedPvhNote);
+            }
+            if pvh_entry.replace(entry).is_some() {
+                return Err(ElfLoadError::DuplicatePvhEntryNote);
+            }
+        }
+        offset = note_end;
+    }
+
+    Ok(pvh_entry)
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
@@ -2452,7 +2541,10 @@ fn load_external_kernel(
     _guest_mem: &GuestMemoryMmap,
     _arch_mem_info: &ArchMemoryInfo,
     _external_kernel: &ExternalKernel,
-) -> std::result::Result<(GuestAddress, Option<InitrdConfig>, Option<String>), StartMicrovmError> {
+) -> std::result::Result<
+    (GuestAddress, Option<InitrdConfig>, Option<String>, bool),
+    StartMicrovmError,
+> {
     Err(StartMicrovmError::KernelFormatUnsupported)
 }
 
@@ -2461,8 +2553,11 @@ fn load_external_kernel(
     guest_mem: &GuestMemoryMmap,
     arch_mem_info: &ArchMemoryInfo,
     external_kernel: &ExternalKernel,
-) -> std::result::Result<(GuestAddress, Option<InitrdConfig>, Option<String>), StartMicrovmError> {
-    let entry_addr: GuestAddress = match external_kernel.format {
+) -> std::result::Result<
+    (GuestAddress, Option<InitrdConfig>, Option<String>, bool),
+    StartMicrovmError,
+> {
+    let (entry_addr, pvh) = match external_kernel.format {
         // Raw images are treated as bundled kernels on x86_64
         #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
         KernelFormat::Raw => unreachable!(),
@@ -2471,13 +2566,14 @@ fn load_external_kernel(
             let data: Vec<u8> = std::fs::read(external_kernel.path.clone())
                 .map_err(StartMicrovmError::RawOpenKernel)?;
             guest_mem.write(&data, GuestAddress(0x8000_0000)).unwrap();
-            GuestAddress(0x8000_0000)
+            (GuestAddress(0x8000_0000), false)
         }
         #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
         KernelFormat::Elf => {
             let data = std::fs::read(external_kernel.path.clone())
                 .map_err(StartMicrovmError::ElfOpenKernel)?;
-            load_elf64_kernel(guest_mem, &data).map_err(StartMicrovmError::ElfLoadKernel)?
+            load_elf64_kernel(guest_mem, &data, external_kernel.pvh_boot)
+                .map_err(StartMicrovmError::ElfLoadKernel)?
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         KernelFormat::PeGz => {
@@ -2496,7 +2592,7 @@ fn load_external_kernel(
                 guest_mem
                     .write(&kernel_data, GuestAddress(0x8000_0000))
                     .unwrap();
-                GuestAddress(0x8000_0000)
+                (GuestAddress(0x8000_0000), false)
             } else {
                 return Err(StartMicrovmError::PeGzInvalid);
             }
@@ -2506,7 +2602,7 @@ fn load_external_kernel(
             let data: Vec<u8> = std::fs::read(external_kernel.path.clone())
                 .map_err(StartMicrovmError::ImageBz2OpenKernel)?;
             let kernel_data = decode_image_bz2_kernel(&data)?;
-            load_elf64_kernel(guest_mem, &kernel_data)
+            load_elf64_kernel(guest_mem, &kernel_data, external_kernel.pvh_boot)
                 .map_err(StartMicrovmError::ImageBz2LoadKernel)?
         }
         #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
@@ -2523,7 +2619,7 @@ fn load_external_kernel(
                 let mut kernel_data: Vec<u8> = Vec::new();
                 gz.read_to_end(&mut kernel_data)
                     .map_err(StartMicrovmError::ImageGzDecoder)?;
-                load_elf64_kernel(guest_mem, &kernel_data)
+                load_elf64_kernel(guest_mem, &kernel_data, external_kernel.pvh_boot)
                     .map_err(StartMicrovmError::ImageGzLoadKernel)?
             } else {
                 return Err(StartMicrovmError::ImageGzInvalid);
@@ -2541,7 +2637,7 @@ fn load_external_kernel(
                 let (_, zstd_data) = data.split_at(magic);
                 let mut kernel_data: Vec<u8> = Vec::new();
                 let _ = zstd::stream::copy_decode(zstd_data, &mut kernel_data);
-                load_elf64_kernel(guest_mem, &kernel_data)
+                load_elf64_kernel(guest_mem, &kernel_data, external_kernel.pvh_boot)
                     .map_err(StartMicrovmError::ImageZstdLoadKernel)?
             } else {
                 return Err(StartMicrovmError::ImageZstdInvalid);
@@ -2565,7 +2661,20 @@ fn load_external_kernel(
         None
     };
 
-    Ok((entry_addr, initrd_config, external_kernel.cmdline.clone()))
+    Ok((
+        entry_addr,
+        initrd_config,
+        external_kernel.cmdline.clone(),
+        pvh,
+    ))
+}
+
+struct LoadedPayload {
+    guest_memory: GuestMemoryMmap,
+    entry_addr: GuestAddress,
+    initrd_config: Option<InitrdConfig>,
+    cmdline: Option<String>,
+    pvh: bool,
 }
 
 fn load_payload(
@@ -2573,15 +2682,7 @@ fn load_payload(
     guest_mem: GuestMemoryMmap,
     _arch_mem_info: &ArchMemoryInfo,
     payload: &Payload,
-) -> std::result::Result<
-    (
-        GuestMemoryMmap,
-        GuestAddress,
-        Option<InitrdConfig>,
-        Option<String>,
-    ),
-    StartMicrovmError,
-> {
+) -> std::result::Result<LoadedPayload, StartMicrovmError> {
     match payload {
         #[cfg(any(
             all(target_arch = "x86_64", target_os = "windows", not(feature = "tee")),
@@ -2633,12 +2734,13 @@ fn load_payload(
                 None
             };
 
-            Ok((
-                guest_mem,
-                GuestAddress(kernel_entry_addr),
+            Ok(LoadedPayload {
+                guest_memory: guest_mem,
+                entry_addr: GuestAddress(kernel_entry_addr),
                 initrd_config,
-                None,
-            ))
+                cmdline: None,
+                pvh: false,
+            })
         }
         #[cfg(all(
             target_arch = "x86_64",
@@ -2674,14 +2776,15 @@ fn load_payload(
                 let (_, region) = memory
                     .remove_region(GuestAddress(kernel_guest_addr), kernel_size as u64)
                     .map_err(StartMicrovmError::GuestMemoryRegionCollection)?;
-                return Ok((
-                    guest_mem
+                return Ok(LoadedPayload {
+                    guest_memory: guest_mem
                         .insert_region(region)
                         .map_err(StartMicrovmError::GuestMemoryRegionCollection)?,
-                    GuestAddress(kernel_entry_addr),
-                    None,
-                    None,
-                ));
+                    entry_addr: GuestAddress(kernel_entry_addr),
+                    initrd_config: None,
+                    cmdline: None,
+                    pvh: false,
+                });
             } else {
                 unsafe {
                     MmapRegion::build_raw(kernel_host_addr as *mut u8, kernel_size, 0, 0)
@@ -2689,25 +2792,38 @@ fn load_payload(
                 }
             };
 
-            Ok((
-                guest_mem
+            Ok(LoadedPayload {
+                guest_memory: guest_mem
                     .insert_region(Arc::new(
                         GuestRegionMmap::new(kernel_region, GuestAddress(kernel_guest_addr))
                             .ok_or(StartMicrovmError::GuestMemoryRegion)?,
                     ))
                     .map_err(StartMicrovmError::GuestMemoryRegionCollection)?,
-                GuestAddress(kernel_entry_addr),
-                None,
-                None,
-            ))
+                entry_addr: GuestAddress(kernel_entry_addr),
+                initrd_config: None,
+                cmdline: None,
+                pvh: false,
+            })
         }
         Payload::ExternalKernel(external_kernel) => {
-            let (entry_addr, initrd_config, cmdline) =
+            let (entry_addr, initrd_config, cmdline, pvh) =
                 load_external_kernel(&guest_mem, _arch_mem_info, external_kernel)?;
-            Ok((guest_mem, entry_addr, initrd_config, cmdline))
+            Ok(LoadedPayload {
+                guest_memory: guest_mem,
+                entry_addr,
+                initrd_config,
+                cmdline,
+                pvh,
+            })
         }
         #[cfg(test)]
-        Payload::Empty => Ok((guest_mem, GuestAddress(0), None, None)),
+        Payload::Empty => Ok(LoadedPayload {
+            guest_memory: guest_mem,
+            entry_addr: GuestAddress(0),
+            initrd_config: None,
+            cmdline: None,
+            pvh: false,
+        }),
         #[cfg(feature = "tee")]
         Payload::Tee => {
             let (kernel_host_addr, kernel_guest_addr, kernel_size) =
@@ -2755,14 +2871,21 @@ fn load_payload(
                 size: initrd_data.len(),
             };
 
-            Ok((
-                guest_mem,
-                GuestAddress(arch::RESET_VECTOR),
-                Some(initrd_config),
-                None,
-            ))
+            Ok(LoadedPayload {
+                guest_memory: guest_mem,
+                entry_addr: GuestAddress(arch::RESET_VECTOR),
+                initrd_config: Some(initrd_config),
+                cmdline: None,
+                pvh: false,
+            })
         }
-        Payload::Firmware => Ok((guest_mem, GuestAddress(arch::RESET_VECTOR), None, None)),
+        Payload::Firmware => Ok(LoadedPayload {
+            guest_memory: guest_mem,
+            entry_addr: GuestAddress(arch::RESET_VECTOR),
+            initrd_config: None,
+            cmdline: None,
+            pvh: false,
+        }),
     }
 }
 
@@ -2770,6 +2893,7 @@ pub struct PayloadConfig {
     entry_addr: GuestAddress,
     initrd_config: Option<InitrdConfig>,
     kernel_cmdline: Option<String>,
+    pvh: bool,
 }
 
 struct MemoryPlacementState {
@@ -3024,8 +3148,13 @@ fn create_guest_memory_with_placement(
         guest_mem
     };
 
-    let (guest_mem, entry_addr, initrd_config, cmdline) =
-        load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
+    let LoadedPayload {
+        guest_memory: guest_mem,
+        entry_addr,
+        initrd_config,
+        cmdline,
+        pvh,
+    } = load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
 
     // Only write firmware if data exists AND this isn't an ExternalKernel payload
     // (ExternalKernel does direct kernel boot and doesn't use EFI firmware)
@@ -3089,6 +3218,7 @@ fn create_guest_memory_with_placement(
         entry_addr,
         initrd_config,
         kernel_cmdline: cmdline.clone(),
+        pvh,
     };
 
     Ok((
@@ -3923,6 +4053,7 @@ fn create_vcpus_x86_64(
     io_bus: &devices::Bus,
     exit_evt: &EventFd,
     kernel_boot: bool,
+    pvh: bool,
     metrics: utils::metrics::MetricsWriter,
     #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
 ) -> super::Result<Vec<Vcpu>> {
@@ -3943,7 +4074,7 @@ fn create_vcpus_x86_64(
         )
         .map_err(Error::Vcpu)?;
 
-        vcpu.configure_x86_64(guest_mem, entry_addr, vcpu_config, kernel_boot)
+        vcpu.configure_x86_64(guest_mem, entry_addr, vcpu_config, kernel_boot, pvh)
             .map_err(Error::Vcpu)?;
 
         vcpus.push(vcpu);
@@ -5263,6 +5394,119 @@ pub mod tests {
         assert_eq!(decode_image_bz2_kernel(&image).unwrap(), KERNEL_DATA);
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn minimal_elf_with_pvh_note(note: &[u8]) -> Vec<u8> {
+        let note_offset = 0x110;
+        let mut elf = vec![0u8; note_offset + note.len()];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[24..32].copy_from_slice(&0x1000_0080u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+        // PT_LOAD segment at guest address 0x1000.
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&4u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&4u64.to_le_bytes());
+        elf[0x100..0x104].copy_from_slice(b"boot");
+
+        // PT_NOTE segment containing the optional Xen PVH entry note.
+        elf[120..124].copy_from_slice(&4u32.to_le_bytes());
+        elf[128..136].copy_from_slice(&(note_offset as u64).to_le_bytes());
+        elf[152..160].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        elf[note_offset..].copy_from_slice(note);
+        elf
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn pvh_entry_note(descriptor: &[u8]) -> Vec<u8> {
+        let mut note = Vec::with_capacity(16 + descriptor.len());
+        note.extend_from_slice(&4u32.to_le_bytes());
+        note.extend_from_slice(&(descriptor.len() as u32).to_le_bytes());
+        note.extend_from_slice(&18u32.to_le_bytes());
+        note.extend_from_slice(b"Xen\0");
+        note.extend_from_slice(descriptor);
+        note.resize((note.len() + 3) & !3, 0);
+        note
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn external_elf_uses_pvh_entry_only_when_requested() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+        for entry in [0x8000_1238u32, u32::MAX] {
+            for descriptor in [
+                entry.to_le_bytes().to_vec(),
+                u64::from(entry).to_le_bytes().to_vec(),
+            ] {
+                let elf = minimal_elf_with_pvh_note(&pvh_entry_note(&descriptor));
+
+                let (linux_entry, uses_pvh) = load_elf64_kernel(&guest_mem, &elf, false).unwrap();
+                assert_eq!(linux_entry, GuestAddress(0x1000_0080));
+                assert!(!uses_pvh);
+
+                let (pvh_entry, uses_pvh) = load_elf64_kernel(&guest_mem, &elf, true).unwrap();
+                assert_eq!(pvh_entry, GuestAddress(u64::from(entry)));
+                assert!(uses_pvh);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn external_elf_with_pvh_opt_in_falls_back_when_note_is_absent() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+        let elf = minimal_elf_with_pvh_note(&[]);
+
+        let (entry, uses_pvh) = load_elf64_kernel(&guest_mem, &elf, true).unwrap();
+        assert_eq!(entry, GuestAddress(0x1000_0080));
+        assert!(!uses_pvh);
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn external_elf_rejects_malformed_pvh_note_when_opted_in() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+        let mut truncated_note = pvh_entry_note(&0x8000_1238u64.to_le_bytes());
+        truncated_note.pop();
+        let out_of_range = u64::from(u32::MAX) + 1;
+        for note in [
+            pvh_entry_note(&[]),
+            pvh_entry_note(&[0; 2]),
+            pvh_entry_note(&[0; 12]),
+            pvh_entry_note(&out_of_range.to_le_bytes()),
+            truncated_note,
+        ] {
+            let elf = minimal_elf_with_pvh_note(&note);
+
+            assert!(matches!(
+                load_elf64_kernel(&guest_mem, &elf, true),
+                Err(ElfLoadError::MalformedPvhNote)
+            ));
+            let (entry, uses_pvh) = load_elf64_kernel(&guest_mem, &elf, false).unwrap();
+            assert_eq!(entry, GuestAddress(0x1000_0080));
+            assert!(!uses_pvh);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    fn external_elf_rejects_duplicate_pvh_notes_with_mixed_widths() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+        let mut notes = pvh_entry_note(&0x8000_1238u32.to_le_bytes());
+        notes.extend_from_slice(&pvh_entry_note(&0x8000_1238u64.to_le_bytes()));
+        let elf = minimal_elf_with_pvh_note(&notes);
+
+        assert!(matches!(
+            load_elf64_kernel(&guest_mem, &elf, true),
+            Err(ElfLoadError::DuplicatePvhEntryNote)
+        ));
+    }
+
     #[cfg(not(target_os = "windows"))]
     fn default_guest_memory(
         mem_size_mib: usize,
@@ -5386,6 +5630,7 @@ pub mod tests {
             &bus,
             &EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             true,
+            false,
             utils::metrics::MetricsWriter::default(),
         )
         .unwrap();
