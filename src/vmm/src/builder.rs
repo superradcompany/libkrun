@@ -4976,6 +4976,50 @@ pub mod tests {
         assert!(vmm.execution_restore_allowed);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn com1_output_works_without_serial_input() {
+        let kernel: GuestMemoryMmap =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        let mut resources = VmResources::default();
+        resources.kernel_bundle = Some(KernelBundle {
+            host_addr: kernel.get_host_address(GuestAddress(0)).unwrap() as u64,
+            guest_addr: 0x20_0000,
+            entry_addr: 0x20_0000,
+            size: 4096,
+        });
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut output = unsafe { File::from_raw_fd(fds[0]) };
+        resources
+            .serial_consoles
+            .push(crate::resources::SerialConsoleConfig {
+                input_fd: -1,
+                output_fd: fds[1],
+            });
+        let mut events = EventManager::new().unwrap();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (vmm, _) = build_microvm_paused(
+            &mut resources,
+            &mut events,
+            None,
+            sender,
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+            Arc::new(AtomicI32::new(0)),
+        )
+        .unwrap();
+
+        assert!(vmm
+            .lock()
+            .unwrap()
+            .pio_device_manager
+            .io_bus
+            .write(0, 0x3f8, b"x"));
+        let mut byte = [0];
+        output.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+    }
+
     fn one_node_numa_topology(host_memory: HostMemoryPolicy) -> NumaTopology {
         NumaTopology {
             nodes: vec![NumaNodeConfig {
