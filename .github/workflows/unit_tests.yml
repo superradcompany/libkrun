@@ -58,6 +58,12 @@ jobs:
       - name: Linux CPUID unit tests
         run: cargo test --locked --manifest-path src/cpuid/Cargo.toml
 
+      - name: Oversized initramfs test
+        run: cargo test --locked -p msb_krun_arch --lib initrd_larger_than_ram_does_not_overflow
+
+      - name: External initramfs overlap test
+        run: cargo test --locked --manifest-path src/vmm/Cargo.toml external_initramfs_must_not_overlap_the_kernel
+
       - name: Virtio descriptor consume test
         run: cargo test --locked -p msb_krun_devices writer_consume_truncates_the_final_slice
 
