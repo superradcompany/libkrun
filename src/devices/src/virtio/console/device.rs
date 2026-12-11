@@ -647,8 +647,9 @@ impl VmmExitObserver for Console {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use polly::event_manager::EventManager;
     use utils::eventfd::EventFd;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
@@ -815,5 +816,41 @@ mod tests {
         let mut reserved = state;
         *reserved.last_mut().unwrap() |= 0x80;
         assert!(source.validate_device_state(&reserved).is_err());
+    }
+
+    #[test]
+    fn console_drains_sigwinch_while_inactive() {
+        let console = Arc::new(Mutex::new(Console::new(vec![port("agent", 32)]).unwrap()));
+        let mut event_manager = EventManager::new().unwrap();
+        event_manager.add_subscriber(console.clone()).unwrap();
+        let sigwinch = |event_manager: &mut EventManager| {
+            console.lock().unwrap().sigwinch_evt.write(1).unwrap();
+            assert_eq!(event_manager.run_with_timeout(0).unwrap(), 1);
+            assert_eq!(event_manager.run_with_timeout(0).unwrap(), 0);
+        };
+
+        sigwinch(&mut event_manager);
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "test-console".into()).unwrap();
+        let queues = console
+            .lock()
+            .unwrap()
+            .queue_config()
+            .iter()
+            .map(|config| {
+                DeviceQueue::new(Queue::new(config.size), Arc::new(EventFd::new(0).unwrap()))
+            })
+            .collect();
+        console
+            .lock()
+            .unwrap()
+            .activate(mem, interrupt, queues)
+            .unwrap();
+        assert_eq!(event_manager.run_with_timeout(0).unwrap(), 1);
+        console.lock().unwrap().reset();
+
+        sigwinch(&mut event_manager);
     }
 }
