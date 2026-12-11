@@ -25,6 +25,8 @@ use crate::x86_64::layout::{EBDA_START, FIRST_ADDR_PAST_32BITS, MMIO_MEM_START};
 #[cfg(feature = "tee")]
 use crate::x86_64::layout::{FIRMWARE_SIZE, FIRMWARE_START};
 use crate::{ArchMemoryInfo, InitrdConfig};
+#[cfg(not(feature = "tee"))]
+use arch_gen::x86::bootparam::E820_RESERVED;
 use arch_gen::x86::bootparam::{boot_params, E820_RAM};
 use utils::align_upwards;
 use vm_memory::Bytes;
@@ -41,6 +43,51 @@ struct BootParamsWrapper(boot_params);
 // It is safe to initialize BootParamsWrap which is a wrapper over `boot_params` (a series of ints).
 unsafe impl ByteValued for BootParamsWrapper {}
 
+#[cfg(not(feature = "tee"))]
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PvhStartInfo {
+    magic: u32,
+    version: u32,
+    flags: u32,
+    nr_modules: u32,
+    modlist_paddr: u64,
+    cmdline_paddr: u64,
+    rsdp_paddr: u64,
+    memmap_paddr: u64,
+    memmap_entries: u32,
+    reserved: u32,
+}
+
+#[cfg(not(feature = "tee"))]
+unsafe impl ByteValued for PvhStartInfo {}
+
+#[cfg(not(feature = "tee"))]
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PvhModuleEntry {
+    paddr: u64,
+    size: u64,
+    cmdline_paddr: u64,
+    reserved: u64,
+}
+
+#[cfg(not(feature = "tee"))]
+unsafe impl ByteValued for PvhModuleEntry {}
+
+#[cfg(not(feature = "tee"))]
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PvhMemmapEntry {
+    addr: u64,
+    size: u64,
+    type_: u32,
+    reserved: u32,
+}
+
+#[cfg(not(feature = "tee"))]
+unsafe impl ByteValued for PvhMemmapEntry {}
+
 /// Errors thrown while configuring x86_64 system.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -49,6 +96,9 @@ pub enum Error {
     /// Error writing MP table to memory.
     #[cfg(not(feature = "tee"))]
     MpTableSetup(mptable::Error),
+    /// Error writing PVH start information to guest memory.
+    #[cfg(not(feature = "tee"))]
+    PvhStartInfoSetup,
     /// Error writing the zero page of guest memory.
     ZeroPageSetup,
     /// Failed to compute initrd address.
@@ -164,7 +214,7 @@ pub fn arch_memory_regions(
         ram_last_addr,
         shm_start_addr,
         page_size,
-        initrd_addr: ram_last_addr - initrd_size,
+        initrd_addr: ram_last_addr.saturating_sub(initrd_size),
         firmware_addr,
     };
     (info, regions)
@@ -240,26 +290,41 @@ pub fn arch_memory_regions(
     (info, regions)
 }
 
+/// Parameters that describe the kernel's x86_64 boot configuration.
+#[derive(Clone, Copy)]
+pub struct SystemBootConfig<'a> {
+    /// Address of the kernel command line in guest memory.
+    pub cmdline_addr: GuestAddress,
+    /// Command line size, including its null terminator.
+    pub cmdline_size: usize,
+    /// Optional initrd loaded into guest memory.
+    pub initrd: Option<&'a InitrdConfig>,
+    /// Whether to use the PVH boot protocol.
+    pub pvh: bool,
+}
+
 /// Configures the system and should be called once per vm before starting vcpu threads.
 ///
 /// # Arguments
 ///
 /// * `guest_mem` - The memory to be used by the guest.
-/// * `cmdline_addr` - Address in `guest_mem` where the kernel command line was loaded.
-/// * `cmdline_size` - Size of the kernel command line in bytes including the null terminator.
-/// * `initrd` - Information about where the ramdisk image was loaded in the `guest_mem`.
+/// * `boot_config` - The kernel command line, initrd, and boot protocol.
 /// * `num_cpus` - Number of virtual CPUs the guest will have.
 /// * `ioapic_num_pins` - Number of redirection entries exposed by the active IOAPIC.
 #[allow(unused_variables)]
 pub fn configure_system(
     guest_mem: &GuestMemoryMmap,
     arch_memory_info: &ArchMemoryInfo,
-    cmdline_addr: GuestAddress,
-    cmdline_size: usize,
-    initrd: &Option<InitrdConfig>,
+    boot_config: SystemBootConfig<'_>,
     num_cpus: u8,
     ioapic_num_pins: usize,
 ) -> super::Result<()> {
+    let SystemBootConfig {
+        cmdline_addr,
+        cmdline_size,
+        initrd,
+        pvh,
+    } = boot_config;
     const KERNEL_BOOT_FLAG_MAGIC: u16 = 0xaa55;
     const KERNEL_HDR_MAGIC: u32 = 0x5372_6448;
     const KERNEL_LOADER_OTHER: u8 = 0xff;
@@ -272,6 +337,12 @@ pub fn configure_system(
     // Note that this puts the mptable at the last 1k of Linux's 640k base RAM
     #[cfg(not(feature = "tee"))]
     mptable::setup_mptable(guest_mem, num_cpus, ioapic_num_pins).map_err(Error::MpTableSetup)?;
+
+    #[cfg(not(feature = "tee"))]
+    if pvh {
+        configure_pvh(guest_mem, arch_memory_info, cmdline_addr, initrd)?;
+        return Ok(());
+    }
 
     let mut params: BootParamsWrapper = BootParamsWrapper(boot_params::default());
 
@@ -341,6 +412,105 @@ pub fn configure_system(
     Ok(())
 }
 
+#[cfg(not(feature = "tee"))]
+fn configure_pvh(
+    guest_mem: &GuestMemoryMmap,
+    arch_memory_info: &ArchMemoryInfo,
+    cmdline_addr: GuestAddress,
+    initrd: Option<&InitrdConfig>,
+) -> Result<(), Error> {
+    const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
+
+    let mut modules = Vec::new();
+    if let Some(initrd) = initrd {
+        modules.push(PvhModuleEntry {
+            paddr: initrd.address.raw_value(),
+            size: initrd.size as u64,
+            ..Default::default()
+        });
+    }
+
+    let mut memmap = Vec::new();
+    add_pvh_memmap_entry(&mut memmap, 0, mptable::MPTABLE_START, E820_RAM);
+    add_pvh_memmap_entry(
+        &mut memmap,
+        mptable::MPTABLE_START,
+        layout::RSDP_ADDR - mptable::MPTABLE_START,
+        E820_RESERVED,
+    );
+
+    let first_addr_past_32bits = GuestAddress(FIRST_ADDR_PAST_32BITS);
+    let end_32bit_gap_start = GuestAddress(MMIO_MEM_START);
+    let himem_start = GuestAddress(layout::HIMEM_START);
+    let last_addr = GuestAddress(arch_memory_info.ram_last_addr);
+    if last_addr < end_32bit_gap_start {
+        add_pvh_memmap_entry(
+            &mut memmap,
+            himem_start.raw_value(),
+            last_addr.unchecked_offset_from(himem_start),
+            E820_RAM,
+        );
+    } else {
+        add_pvh_memmap_entry(
+            &mut memmap,
+            himem_start.raw_value(),
+            end_32bit_gap_start.unchecked_offset_from(himem_start),
+            E820_RAM,
+        );
+        if last_addr > first_addr_past_32bits {
+            add_pvh_memmap_entry(
+                &mut memmap,
+                first_addr_past_32bits.raw_value(),
+                last_addr.unchecked_offset_from(first_addr_past_32bits),
+                E820_RAM,
+            );
+        }
+    }
+
+    let start_info = PvhStartInfo {
+        magic: XEN_HVM_START_MAGIC_VALUE,
+        version: 1,
+        nr_modules: modules.len() as u32,
+        modlist_paddr: if modules.is_empty() {
+            0
+        } else {
+            layout::MODLIST_START
+        },
+        cmdline_paddr: cmdline_addr.raw_value(),
+        memmap_paddr: layout::MEMMAP_START,
+        memmap_entries: memmap.len() as u32,
+        ..Default::default()
+    };
+
+    guest_mem
+        .write_obj(start_info, GuestAddress(layout::PVH_INFO_START))
+        .map_err(|_| Error::PvhStartInfoSetup)?;
+    for (index, module) in modules.iter().enumerate() {
+        let offset = (index * std::mem::size_of::<PvhModuleEntry>()) as u64;
+        guest_mem
+            .write_obj(*module, GuestAddress(layout::MODLIST_START + offset))
+            .map_err(|_| Error::PvhStartInfoSetup)?;
+    }
+    for (index, entry) in memmap.iter().enumerate() {
+        let offset = (index * std::mem::size_of::<PvhMemmapEntry>()) as u64;
+        guest_mem
+            .write_obj(*entry, GuestAddress(layout::MEMMAP_START + offset))
+            .map_err(|_| Error::PvhStartInfoSetup)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "tee"))]
+fn add_pvh_memmap_entry(memmap: &mut Vec<PvhMemmapEntry>, addr: u64, size: u64, type_: u32) {
+    memmap.push(PvhMemmapEntry {
+        addr,
+        size,
+        type_,
+        reserved: 0,
+    });
+}
+
 /// Add an e820 region to the e820 map.
 /// Returns Ok(()) if successful, or an error if there is no space left in the map.
 fn add_e820_entry(
@@ -404,19 +574,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "tee"))]
+    fn initrd_larger_than_ram_does_not_overflow() {
+        let (info, _) = arch_memory_regions(128 << 20, None, 0, 1 << 30, None);
+        assert_eq!(info.initrd_addr, 0);
+    }
+
+    #[test]
     fn test_system_configuration() {
         let no_vcpus = 4;
         let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let info = ArchMemoryInfo::default();
-        let config_err = configure_system(
-            &gm,
-            &info,
-            GuestAddress(0),
-            0,
-            &None,
-            1,
-            KVM_IOAPIC_NUM_PINS,
-        );
+        let boot_config = SystemBootConfig {
+            cmdline_addr: GuestAddress(0),
+            cmdline_size: 0,
+            initrd: None,
+            pvh: false,
+        };
+        let config_err = configure_system(&gm, &info, boot_config, 1, KVM_IOAPIC_NUM_PINS);
         assert!(config_err.is_err());
         #[cfg(not(feature = "tee"))]
         assert_eq!(
@@ -432,9 +607,7 @@ mod tests {
         configure_system(
             &gm,
             &arch_mem_info,
-            GuestAddress(0),
-            0,
-            &None,
+            boot_config,
             no_vcpus,
             KVM_IOAPIC_NUM_PINS,
         )
@@ -448,9 +621,7 @@ mod tests {
         configure_system(
             &gm,
             &arch_mem_info,
-            GuestAddress(0),
-            0,
-            &None,
+            boot_config,
             no_vcpus,
             KVM_IOAPIC_NUM_PINS,
         )
@@ -464,13 +635,78 @@ mod tests {
         configure_system(
             &gm,
             &arch_mem_info,
-            GuestAddress(0),
-            0,
-            &None,
+            boot_config,
             no_vcpus,
             KVM_IOAPIC_NUM_PINS,
         )
         .unwrap();
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn test_pvh_system_configuration_writes_boot_info_and_initrd() {
+        let memory_size = 128 << 20;
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), memory_size)]).unwrap();
+        let arch_memory_info = ArchMemoryInfo {
+            ram_last_addr: memory_size as u64,
+            ..Default::default()
+        };
+        let initrd = Some(InitrdConfig {
+            address: GuestAddress(0x0200_0000),
+            size: 4096,
+        });
+
+        configure_system(
+            &guest_mem,
+            &arch_memory_info,
+            SystemBootConfig {
+                cmdline_addr: GuestAddress(layout::CMDLINE_START),
+                cmdline_size: 12,
+                initrd: initrd.as_ref(),
+                pvh: true,
+            },
+            1,
+            KVM_IOAPIC_NUM_PINS,
+        )
+        .unwrap();
+
+        let start_info: PvhStartInfo = guest_mem
+            .read_obj(GuestAddress(layout::PVH_INFO_START))
+            .unwrap();
+        assert_eq!(start_info.magic, 0x336e_c578);
+        assert_eq!(start_info.version, 1);
+        assert_eq!(start_info.nr_modules, 1);
+        assert_eq!(start_info.modlist_paddr, layout::MODLIST_START);
+        assert_eq!(start_info.cmdline_paddr, layout::CMDLINE_START);
+        assert_eq!(start_info.memmap_paddr, layout::MEMMAP_START);
+        assert_eq!(start_info.memmap_entries, 3);
+
+        let module: PvhModuleEntry = guest_mem
+            .read_obj(GuestAddress(layout::MODLIST_START))
+            .unwrap();
+        assert_eq!(module.paddr, 0x0200_0000);
+        assert_eq!(module.size, 4096);
+
+        let first_map: PvhMemmapEntry = guest_mem
+            .read_obj(GuestAddress(layout::MEMMAP_START))
+            .unwrap();
+        let second_map: PvhMemmapEntry = guest_mem
+            .read_obj(GuestAddress(layout::MEMMAP_START + 24))
+            .unwrap();
+        let third_map: PvhMemmapEntry = guest_mem
+            .read_obj(GuestAddress(layout::MEMMAP_START + 48))
+            .unwrap();
+        assert_eq!(first_map.addr, 0);
+        assert_eq!(first_map.size, mptable::MPTABLE_START);
+        assert_eq!(first_map.type_, E820_RAM);
+        assert_eq!(second_map.addr, mptable::MPTABLE_START);
+        assert_eq!(second_map.type_, E820_RESERVED);
+        assert_eq!(third_map.addr, layout::HIMEM_START);
+        assert_eq!(
+            third_map.addr + third_map.size,
+            arch_memory_info.ram_last_addr
+        );
+        assert_eq!(third_map.type_, E820_RAM);
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub enum KernelFormat {
 pub struct ExternalKernel {
     pub path: PathBuf,
     pub format: KernelFormat,
+    pub pvh_boot: bool,
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_size: u64,
     pub cmdline: Option<String>,
