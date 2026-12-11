@@ -1,0 +1,39 @@
+name: External kernel
+on: [pull_request]
+
+jobs:
+  external-kernel-x86_64:
+    name: External kernel boot (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EXTERNAL_KERNEL_FIRMWARE_DIR: ${{ github.workspace }}/test-firmware
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: superradcompany/libkrunfw
+          ref: 223f11693774646eaa8ba892e3a6ebd07653154b
+          path: test-firmware
+          persist-credentials: false
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+
+      - name: Install kernel build packages
+        run: sudo apt-get install -y --no-install-recommends flex bison libelf-dev libssl-dev bc
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo usermod -a -G kvm $USER
+
+      - name: Build the libkrunfw vmlinux and rust_vm
+        run: tests/external-kernel/ci.sh build
+
+      - name: Boot rust_vm with KRUN_KERNEL_PATH
+        timeout-minutes: 5
+        run: tests/external-kernel/ci.sh run
