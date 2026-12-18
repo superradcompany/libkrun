@@ -705,6 +705,15 @@ pub struct Block {
 }
 
 impl Block {
+    /// Capacity advertised to the guest by the admitted backend. A placeholder retains
+    /// geometry for device emulation but cannot establish that backing is available.
+    pub fn available_capacity_bytes(&self) -> Option<u64> {
+        if self.unavailable {
+            return None;
+        }
+        self.config.capacity.checked_mul(SECTOR_SIZE)
+    }
+
     /// Recreate the guest-visible contract while denying all storage I/O.
     /// No source path is accepted or opened. Identity queries remain available.
     pub fn new_unavailable(state: &BlockState, metrics: BlockMetricsWriter) -> io::Result<Self> {
@@ -1156,6 +1165,7 @@ impl Block {
             self.windows_raw_file = backend.windows_raw_file;
         }
         self.disk = Some(disk);
+        self.unavailable = false;
         Ok(())
     }
 
@@ -1549,7 +1559,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     use utils::tempfile::TempFile;
 
-    #[cfg(target_os = "linux")]
     use crate::virtio::block::BlockLayerSpec;
 
     use super::*;
@@ -1626,6 +1635,7 @@ mod tests {
         block.grow_capacity(2 * 1024 * 1024).unwrap();
         let capacity = block.config.capacity;
         assert_eq!(capacity, 4096);
+        assert_eq!(block.available_capacity_bytes(), Some(2 * 1024 * 1024));
         assert_eq!(block.disk.as_ref().unwrap().nsectors, 4096);
         let mut data = [0u8; 512];
         let disk = block.disk_image.lock().unwrap();
@@ -1793,6 +1803,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(block.capture_state().unwrap(), state);
+            assert_eq!(block.available_capacity_bytes(), None);
             block.stop_worker().unwrap();
             let disk = block.disk.take().unwrap();
             assert!(disk.unavailable);
@@ -1852,6 +1863,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reattached_block_reports_backed_capacity() {
+        let image = temp_image_path("reattached-capacity");
+        let size = 2 * 1024 * 1024;
+        File::create(&image).unwrap().set_len(size).unwrap();
+        let spec = BlockBackendSpec::new(vec![BlockLayerSpec::new(&image, ImageType::Raw)]);
+        let replacement = PreparedBlockBackend::open(&spec).unwrap();
+        let state = BlockState {
+            version: BLOCK_STATE_VERSION,
+            id: "reattached".into(),
+            partuuid: None,
+            capacity_sectors: size / SECTOR_SIZE,
+            disk_image_id: b"reattached".to_vec(),
+            avail_features: (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_BLK_F_FLUSH),
+            cache_type: CacheType::Writeback,
+            read_only: false,
+        };
+        let mut block = Block::new_unavailable(
+            &state,
+            MetricsWriter::default().register_block_device(state.id.clone()),
+        )
+        .unwrap();
+        // Model matching discard geometry independently of the host filesystem's alignment.
+        block.config.discard_sector_alignment =
+            replacement.discard_alignment as u32 / SECTOR_SIZE as u32;
+        assert_eq!(block.available_capacity_bytes(), None);
+
+        let incompatible = PreparedBlockBackend::open(&spec.read_only(true)).unwrap();
+        assert!(block.replace_backend(incompatible).is_err());
+        assert_eq!(block.available_capacity_bytes(), None);
+        assert!(block.disk.as_ref().unwrap().unavailable);
+
+        block.replace_backend(replacement).unwrap();
+        let available_capacity = block.available_capacity_bytes();
+        assert!(!block.disk.as_ref().unwrap().unavailable);
+        assert_eq!(block.capture_state().unwrap(), state);
+        drop(block);
+        std::fs::remove_file(image).unwrap();
+
+        assert_eq!(available_capacity, Some(size));
     }
 
     #[cfg(target_os = "linux")]
