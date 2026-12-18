@@ -1165,6 +1165,7 @@ impl Block {
             self.windows_raw_file = backend.windows_raw_file;
         }
         self.disk = Some(disk);
+        self.unavailable = false;
         Ok(())
     }
 
@@ -1558,7 +1559,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     use utils::tempfile::TempFile;
 
-    #[cfg(target_os = "linux")]
     use crate::virtio::block::BlockLayerSpec;
 
     use super::*;
@@ -1863,6 +1863,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reattached_block_reports_backed_capacity() {
+        let image = temp_image_path("reattached-capacity");
+        let size = 2 * 1024 * 1024;
+        File::create(&image).unwrap().set_len(size).unwrap();
+        let spec = BlockBackendSpec::new(vec![BlockLayerSpec::new(&image, ImageType::Raw)]);
+        let replacement = PreparedBlockBackend::open(&spec).unwrap();
+        let state = BlockState {
+            version: BLOCK_STATE_VERSION,
+            id: "reattached".into(),
+            partuuid: None,
+            capacity_sectors: size / SECTOR_SIZE,
+            disk_image_id: b"reattached".to_vec(),
+            avail_features: (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_BLK_F_FLUSH),
+            cache_type: CacheType::Writeback,
+            read_only: false,
+        };
+        let mut block = Block::new_unavailable(
+            &state,
+            MetricsWriter::default().register_block_device(state.id.clone()),
+        )
+        .unwrap();
+        // Model matching discard geometry independently of the host filesystem's alignment.
+        block.config.discard_sector_alignment =
+            replacement.discard_alignment as u32 / SECTOR_SIZE as u32;
+        assert_eq!(block.available_capacity_bytes(), None);
+
+        let incompatible = PreparedBlockBackend::open(&spec.read_only(true)).unwrap();
+        assert!(block.replace_backend(incompatible).is_err());
+        assert_eq!(block.available_capacity_bytes(), None);
+        assert!(block.disk.as_ref().unwrap().unavailable);
+
+        block.replace_backend(replacement).unwrap();
+        let available_capacity = block.available_capacity_bytes();
+        assert!(!block.disk.as_ref().unwrap().unavailable);
+        assert_eq!(block.capture_state().unwrap(), state);
+        drop(block);
+        std::fs::remove_file(image).unwrap();
+
+        assert_eq!(available_capacity, Some(size));
     }
 
     #[cfg(target_os = "linux")]
