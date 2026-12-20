@@ -310,12 +310,21 @@ impl BlockWorker {
             if self.stopping.load(Ordering::Acquire) {
                 break;
             }
-            self.device_queue.queue.disable_notification(&mem).unwrap();
+            if let Err(e) = self.device_queue.queue.disable_notification(&mem) {
+                error!("virtio-blk: failed to disable queue notifications: {e:?}");
+                break;
+            }
 
             self.process_queue(&mem);
 
             let queue_needs_more_processing =
-                self.device_queue.queue.enable_notification(&mem).unwrap();
+                match self.device_queue.queue.enable_notification(&mem) {
+                    Ok(more) => more,
+                    Err(e) => {
+                        error!("virtio-blk: failed to enable queue notifications: {e:?}");
+                        break;
+                    }
+                };
             if self.stopping.load(Ordering::Acquire) || !queue_needs_more_processing {
                 break;
             }
@@ -333,12 +342,21 @@ impl BlockWorker {
             if self.stopping.load(Ordering::Acquire) {
                 break;
             }
-            self.device_queue.queue.disable_notification(&mem).unwrap();
+            if let Err(e) = self.device_queue.queue.disable_notification(&mem) {
+                error!("virtio-blk: failed to disable queue notifications: {e:?}");
+                break;
+            }
 
             self.process_queue(&mem, pending_raw);
 
             let queue_needs_more_processing =
-                self.device_queue.queue.enable_notification(&mem).unwrap();
+                match self.device_queue.queue.enable_notification(&mem) {
+                    Ok(more) => more,
+                    Err(e) => {
+                        error!("virtio-blk: failed to enable queue notifications: {e:?}");
+                        break;
+                    }
+                };
 
             if self.stopping.load(Ordering::Acquire) {
                 break;
@@ -409,7 +427,12 @@ impl BlockWorker {
                 error!("failed to add used elements to the queue: {e:?}");
             }
 
-            if self.device_queue.queue.needs_notification(mem).unwrap() {
+            if self
+                .device_queue
+                .queue
+                .needs_notification(mem)
+                .unwrap_or(true)
+            {
                 if let Err(e) = self.interrupt.try_signal_used_queue() {
                     error!("error signalling queue: {e:?}");
                 }
@@ -524,7 +547,12 @@ impl BlockWorker {
             error!("failed to add used elements to the queue: {e:?}");
         }
 
-        if self.device_queue.queue.needs_notification(mem).unwrap() {
+        if self
+            .device_queue
+            .queue
+            .needs_notification(mem)
+            .unwrap_or(true)
+        {
             if let Err(e) = self.interrupt.try_signal_used_queue() {
                 error!("error signalling queue: {e:?}");
             }
@@ -822,7 +850,7 @@ impl BlockWorker {
             .device_queue
             .queue
             .needs_notification(&request.mem)
-            .unwrap()
+            .unwrap_or(true)
         {
             if let Err(e) = self.interrupt.try_signal_used_queue() {
                 error!("error signalling queue: {e:?}");

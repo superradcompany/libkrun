@@ -609,8 +609,20 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
+        if w.available_bytes() < size_of::<OutHeader>() {
+            return Err(Error::EncodeMessage(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "FUSE read reply buffer smaller than OutHeader",
+            )));
+        }
+
         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
+        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).map_err(|_| {
+            Error::EncodeMessage(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to split FUSE read reply buffer",
+            ))
+        })?);
 
         match self.fs.read(
             Context::from(in_header),
@@ -1021,7 +1033,14 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         let available_bytes = w.available_bytes();
-        if available_bytes < size as usize {
+        if available_bytes < size_of::<OutHeader>() {
+            return Err(Error::EncodeMessage(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "FUSE readdir reply buffer smaller than OutHeader",
+            )));
+        }
+        let required_bytes = size_of::<OutHeader>().checked_add(size as usize);
+        if required_bytes.is_none_or(|req| available_bytes < req) {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
                 in_header.unique,
@@ -1030,7 +1049,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // Skip over enough bytes for the header.
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
+        let mut cursor = w.split_at(size_of::<OutHeader>()).map_err(|_| {
+            Error::EncodeMessage(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to split FUSE readdir reply buffer",
+            ))
+        })?;
 
         let res = if plus {
             self.fs.readdirplus(
@@ -1679,8 +1703,9 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
             .checked_sub(size_of::<ExtHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
+        let (current_extension_bytes, next_extension_bytes) = remaining_bytes
+            .split_at_checked(extension_size)
+            .ok_or(Error::InvalidHeaderLength)?;
 
         let ext_type = ExtType::try_from(extension_header.ext_type)
             .map_err(|_| Error::DecodeMessage(einval()))?;
@@ -1695,9 +1720,9 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
                 extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
             }
             ExtType::SupGroups => {
-                // We're not exposing this feature to the guest, so we shouldn't get
-                // any messages including this extension.
-                unimplemented!("Support for supplemental groups is not implemented");
+                // We're not exposing this feature to the guest, so reject it cleanly instead of
+                // panicking the host VMM worker thread.
+                return Err(Error::DecodeMessage(einval()));
             }
         }
 
@@ -1875,5 +1900,83 @@ mod tests {
                 assert_eq!(reply, vec![REPLY_SENTINEL; 128], "opcode {opcode:?}");
             }
         }
+    }
+
+    #[test]
+    fn read_and_readdir_short_reply_buffer_return_error_without_panic() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
+        let req_addr = GuestAddress(0x1000);
+        let reply_addr = GuestAddress(0x2000);
+
+        for opcode in [Opcode::Read, Opcode::Readdir] {
+            let body = ReadIn {
+                fh: 1,
+                offset: 0,
+                size: 64,
+                ..Default::default()
+            };
+            let header = InHeader {
+                len: (size_of::<InHeader>() + size_of::<ReadIn>()) as u32,
+                opcode: opcode as u32,
+                unique: 7,
+                nodeid: 1,
+                ..Default::default()
+            };
+            let mut request = header.as_slice().to_vec();
+            request.extend_from_slice(body.as_slice());
+            mem.write_slice(&request, req_addr).unwrap();
+
+            // Writable reply descriptor smaller than size_of::<OutHeader>() (16 bytes).
+            let chain = create_descriptor_chain(
+                &mem,
+                GuestAddress(0x3000),
+                GuestAddress(0x4000),
+                vec![
+                    (DescriptorType::Readable, request.len() as u32),
+                    (DescriptorType::Writable, 4),
+                ],
+                0,
+            )
+            .unwrap();
+            mem.write_slice(&request, GuestAddress(0x4000)).unwrap();
+            let reader = Reader::new(&mem, chain.clone()).unwrap();
+            let writer = Writer::new(&mem, chain).unwrap();
+            let server = Server::new(Arc::new(DegradedFs { unavailable: false }), 0);
+            let exit_code = Arc::new(AtomicI32::new(0));
+            let res = server.handle_message(
+                reader,
+                writer,
+                &None,
+                &exit_code,
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                &None,
+            );
+            assert!(
+                matches!(res, Err(Error::EncodeMessage(_))),
+                "expected EncodeMessage for short reply buffer on {opcode:?}, got {res:?}"
+            );
+            let _ = reply_addr;
+        }
+    }
+
+    #[test]
+    fn get_extensions_rejects_oversized_size_and_supgroups_without_panic() {
+        let oversized = ExtHeader {
+            size: u32::MAX,
+            ext_type: 1,
+        };
+        assert!(matches!(
+            get_extensions(FsOptions::SECURITY_CTX, 0, oversized.as_slice()),
+            Err(Error::InvalidHeaderLength)
+        ));
+
+        let supgroups = ExtHeader {
+            size: size_of::<ExtHeader>() as u32,
+            ext_type: 2, // FUSE_EXT_GROUPS -> ExtType::SupGroups
+        };
+        assert!(matches!(
+            get_extensions(FsOptions::CREATE_SUPP_GROUP, 0, supgroups.as_slice()),
+            Err(Error::DecodeMessage(_))
+        ));
     }
 }

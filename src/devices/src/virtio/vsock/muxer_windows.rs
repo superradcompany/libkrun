@@ -11,11 +11,11 @@ use vm_memory::GuestMemoryMmap;
 
 use super::super::Queue as VirtQueue;
 use super::custom_stream::CustomStreamProxy;
-use super::defs::uapi;
+use super::defs::{self, uapi};
 use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::VsockPacket;
-use super::proxy::{Proxy, ProxyRemoval, ProxyUpdate};
+use super::proxy::{PendingWriteBudget, Proxy, ProxyRemoval, ProxyUpdate};
 use super::reaper::ReaperThread;
 use super::{
     TsiFlags, VsockConnectRequest, VsockDatagramPortBackend, VsockNotifier, VsockPollable,
@@ -77,6 +77,7 @@ pub struct VsockMuxer {
     epoll: Arc<Epoll>,
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
+    tx_budget: PendingWriteBudget,
     reaper_sender: Option<Sender<u64>>,
     custom_port_map: Option<HashMap<u32, Arc<dyn VsockPortBackend>>>,
     stop_evt: EventFd,
@@ -141,6 +142,7 @@ impl VsockMuxer {
             epoll: Arc::new(Epoll::new().unwrap()),
             interrupt: None,
             proxy_map: Arc::new(RwLock::new(HashMap::new())),
+            tx_budget: PendingWriteBudget::new(defs::MAX_TOTAL_TX_BUF_BYTES),
             reaper_sender: None,
             custom_port_map,
             stop_evt: EventFd::new(EFD_NONBLOCK).expect("failed to create vsock stop event"),
@@ -326,6 +328,10 @@ impl VsockMuxer {
         let (Some(mem), Some(queue)) = (&self.mem, &self.queue) else {
             return;
         };
+        if self.proxy_map.read().unwrap().len() >= defs::MAX_ACTIVE_PROXIES {
+            self.push_reset(pkt);
+            return;
+        }
         let notifier = match VsockNotifier::new() {
             Ok(notifier) => notifier,
             Err(err) => {
@@ -361,6 +367,7 @@ impl VsockMuxer {
             mem.clone(),
             queue.clone(),
             self.rxq.clone(),
+            self.tx_budget.clone(),
         ) {
             Ok(proxy) => proxy,
             Err(err) => {

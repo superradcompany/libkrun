@@ -453,6 +453,7 @@ impl VmBuilder {
         #[cfg(not(target_os = "windows"))]
         let (
             vsock_unix_ipc_port_map,
+            vsock_unix_listen_peer_filters,
             vsock_custom_port_map,
             vsock_custom_dgram_port_map,
             vsock_host_port_map,
@@ -460,13 +461,14 @@ impl VmBuilder {
             let mut occupied_stream_ports = HashSet::new();
             let mut occupied_dgram_ports = HashSet::new();
             let mut unix_routes = HashMap::new();
+            let mut unix_listen_filters = HashMap::new();
             let mut custom_routes = HashMap::new();
             let mut custom_dgram_routes = HashMap::new();
 
             for route in self.vsock.routes {
                 let (port, path) = match &route {
                     VsockRoute::UnixConnect { port, path }
-                    | VsockRoute::UnixListen { port, path } => (*port, Some(path)),
+                    | VsockRoute::UnixListen { port, path, .. } => (*port, Some(path)),
                     VsockRoute::Custom { port, .. } | VsockRoute::CustomDatagram { port, .. } => {
                         (*port, None)
                     }
@@ -503,8 +505,15 @@ impl VmBuilder {
                     VsockRoute::UnixConnect { port, path } => {
                         unix_routes.insert(port, (path, false));
                     }
-                    VsockRoute::UnixListen { port, path } => {
+                    VsockRoute::UnixListen {
+                        port,
+                        path,
+                        peer_filter,
+                    } => {
                         unix_routes.insert(port, (path, true));
+                        if let Some(filter) = peer_filter {
+                            unix_listen_filters.insert(port, filter);
+                        }
                     }
                     VsockRoute::Custom { port, backend } => {
                         custom_routes.insert(port, backend);
@@ -560,6 +569,7 @@ impl VmBuilder {
 
             (
                 (!unix_routes.is_empty()).then_some(unix_routes),
+                unix_listen_filters,
                 (!custom_routes.is_empty()).then_some(custom_routes),
                 (!custom_dgram_routes.is_empty()).then_some(custom_dgram_routes),
                 (!host_map.is_empty()).then_some(host_map),
@@ -904,6 +914,8 @@ impl VmBuilder {
             enable_inet_hijack,
             #[cfg(not(target_os = "windows"))]
             vsock_unix_ipc_port_map,
+            #[cfg(not(target_os = "windows"))]
+            vsock_unix_listen_peer_filters,
             vsock_custom_port_map,
             #[cfg(not(target_os = "windows"))]
             vsock_custom_dgram_port_map,

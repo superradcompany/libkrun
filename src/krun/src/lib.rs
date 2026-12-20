@@ -270,6 +270,8 @@ pub use backends::fs::DynFileSystem;
 #[cfg(feature = "net")]
 pub use backends::net::NetBackend;
 
+#[cfg(not(target_os = "windows"))]
+pub use backends::vsock::UnixPeerFilter;
 pub use backends::vsock::{
     VsockConnectRequest, VsockNotifier, VsockPortBackend, VsockShutdown, VsockStreamBackend,
 };

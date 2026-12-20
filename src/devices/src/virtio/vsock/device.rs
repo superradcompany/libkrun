@@ -90,6 +90,11 @@ impl Vsock {
         defs::VSOCK_DEV_ID
     }
 
+    #[cfg(unix)]
+    pub fn set_unix_listen_peer_filters(&mut self, filters: HashMap<u32, super::UnixPeerFilter>) {
+        self.muxer.set_unix_listen_peer_filters(filters);
+    }
+
     pub fn cid(&self) -> u64 {
         self.cid
     }

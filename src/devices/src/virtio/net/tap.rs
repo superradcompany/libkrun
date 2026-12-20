@@ -26,6 +26,11 @@ pub struct Tap {
 impl Tap {
     /// Create an endpoint using the file descriptor of a tap device
     pub fn new(tap_name: String, vnet_features: u64) -> Result<Self, ConnectError> {
+        // `ifr_name` is a NUL-terminated fixed-size `[c_char; IFNAMSIZ]` buffer.
+        if tap_name.len() >= libc::IFNAMSIZ || tap_name.as_bytes().contains(&0) {
+            return Err(ConnectError::InvalidAddress(nix::Error::EINVAL));
+        }
+
         let fd = match open("/dev/net/tun", OFlag::O_RDWR, Mode::empty()) {
             Ok(fd) => fd,
             Err(err) => return Err(ConnectError::OpenNetTun(err)),
@@ -33,6 +38,8 @@ impl Tap {
 
         let mut req: ifreq = unsafe { mem::zeroed() };
 
+        // SAFETY: `tap_name.len() < libc::IFNAMSIZ == req.ifr_name.len()` was validated above,
+        // leaving at least one trailing NUL byte in `req.ifr_name`.
         unsafe {
             ptr::copy_nonoverlapping(
                 tap_name.as_ptr() as *const c_char,
@@ -128,5 +135,23 @@ impl NetBackend for Tap {
 
     fn raw_socket_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_new_rejects_oversized_and_nul_names() {
+        let too_long = "a".repeat(libc::IFNAMSIZ);
+        assert!(matches!(
+            Tap::new(too_long, 0),
+            Err(ConnectError::InvalidAddress(nix::Error::EINVAL))
+        ));
+        assert!(matches!(
+            Tap::new("tap0\0bad".to_string(), 0),
+            Err(ConnectError::InvalidAddress(nix::Error::EINVAL))
+        ));
     }
 }

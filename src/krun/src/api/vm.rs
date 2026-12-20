@@ -19,9 +19,9 @@ use std::env;
 use std::ffi::CString;
 
 use crossbeam_channel::unbounded;
-#[cfg(not(target_os = "windows"))]
-use devices::virtio::vsock::VsockDatagramPortBackend;
 use devices::virtio::vsock::VsockPortBackend;
+#[cfg(not(target_os = "windows"))]
+use devices::virtio::vsock::{UnixPeerFilter, VsockDatagramPortBackend};
 use log::error;
 use polly::event_manager::EventManager;
 use utils::eventfd::EventFd;
@@ -78,6 +78,8 @@ pub struct Vm {
     enable_inet_hijack: bool,
     #[cfg(not(target_os = "windows"))]
     vsock_unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
+    #[cfg(not(target_os = "windows"))]
+    vsock_unix_listen_peer_filters: HashMap<u32, UnixPeerFilter>,
     vsock_custom_port_map: Option<HashMap<u32, Arc<dyn VsockPortBackend>>>,
     #[cfg(not(target_os = "windows"))]
     vsock_custom_dgram_port_map: Option<HashMap<u32, Arc<dyn VsockDatagramPortBackend>>>,
@@ -355,6 +357,10 @@ impl Vm {
         #[cfg(not(target_os = "windows"))] vsock_unix_ipc_port_map: Option<
             HashMap<u32, (PathBuf, bool)>,
         >,
+        #[cfg(not(target_os = "windows"))] vsock_unix_listen_peer_filters: HashMap<
+            u32,
+            UnixPeerFilter,
+        >,
         vsock_custom_port_map: Option<HashMap<u32, Arc<dyn VsockPortBackend>>>,
         #[cfg(not(target_os = "windows"))] vsock_custom_dgram_port_map: Option<
             HashMap<u32, Arc<dyn VsockDatagramPortBackend>>,
@@ -380,6 +386,8 @@ impl Vm {
             enable_inet_hijack,
             #[cfg(not(target_os = "windows"))]
             vsock_unix_ipc_port_map,
+            #[cfg(not(target_os = "windows"))]
+            vsock_unix_listen_peer_filters,
             vsock_custom_port_map,
             #[cfg(not(target_os = "windows"))]
             vsock_custom_dgram_port_map,
@@ -852,6 +860,7 @@ impl Vm {
             guest_cid: 3,
             host_port_map: self.vsock_host_port_map.take(),
             unix_ipc_port_map: self.vsock_unix_ipc_port_map.take(),
+            unix_listen_peer_filters: std::mem::take(&mut self.vsock_unix_listen_peer_filters),
             custom_port_map: self.vsock_custom_port_map.take(),
             custom_dgram_port_map: self.vsock_custom_dgram_port_map.take(),
             tsi_flags,
@@ -1344,6 +1353,8 @@ mod tests {
             false,
             #[cfg(not(target_os = "windows"))]
             None,
+            #[cfg(not(target_os = "windows"))]
+            std::collections::HashMap::new(),
             None,
             #[cfg(not(target_os = "windows"))]
             None,
@@ -1527,6 +1538,7 @@ mod tests {
             Arc::new(AtomicI32::new(i32::MAX)),
             enable_inet_hijack,
             None,
+            std::collections::HashMap::new(),
             None,
             None,
             None,
