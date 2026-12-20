@@ -4268,9 +4268,12 @@ fn autoconfigure_console_ports(
     use self::StartMicrovmError::*;
 
     let mut console_output_path: Option<PathBuf> = None;
-    if let Some(path) = vm_resources.console_output.clone() {
-        if !vm_resources.disable_implicit_console && creating_implicit_console {
-            console_output_path = Some(path)
+    let mut console_output_to_log = false;
+    if !vm_resources.disable_implicit_console && creating_implicit_console {
+        if let Some(path) = vm_resources.console_output.clone() {
+            console_output_path = Some(path);
+        } else if vm_resources.console_output_to_log {
+            console_output_to_log = true;
         }
     }
 
@@ -4288,6 +4291,12 @@ fn autoconfigure_console_ports(
             Some(port_io::input_empty().unwrap()),
             Some(port_io::output_file(file).unwrap()),
             term_fd,
+        )])
+    } else if console_output_to_log {
+        Ok(vec![PortDescription::console(
+            Some(port_io::input_empty().unwrap()),
+            Some(port_io::output_to_log_as_err()),
+            port_io::term_fixed_size(0, 0),
         )])
     } else {
         let (input_fd, output_fd, err_fd) = match cfg {

@@ -362,6 +362,11 @@ pub struct VmResources {
     pub snd_device: bool,
     /// File to send console output.
     pub console_output: Option<PathBuf>,
+    /// Route the implicit `hvc0` console to a single non-TTY log-backed port (`PortOutputLog`)
+    /// without attaching extra `krun-stdin`/`krun-stdout`/`krun-stderr` pipe ports or inspecting
+    /// host `isatty()` state. Keeps the virtio-console port topology identical to
+    /// `console_output: Some(path)` across snapshot capture and restore.
+    pub console_output_to_log: bool,
     /// SMBIOS OEM Strings
     pub smbios_oem_strings: Option<Vec<String>>,
     /// Whether to enable nested virtualization.
@@ -452,6 +457,7 @@ impl Default for VmResources {
             #[cfg(feature = "snd")]
             snd_device: false,
             console_output: None,
+            console_output_to_log: false,
             smbios_oem_strings: None,
             nested_enabled: crate::nested_virt::default_enabled(),
             split_irqchip: false,
@@ -708,6 +714,14 @@ impl VmResources {
 
     pub fn set_console_output(&mut self, console_output: PathBuf) {
         self.console_output = Some(console_output);
+        self.console_output_to_log = false;
+    }
+
+    pub fn set_console_output_to_log(&mut self, enabled: bool) {
+        self.console_output_to_log = enabled;
+        if enabled {
+            self.console_output = None;
+        }
     }
 
     /// Sets a network device to be attached when the VM starts.
