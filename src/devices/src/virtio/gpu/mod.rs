@@ -2,6 +2,8 @@ mod device;
 pub mod display;
 mod edid;
 mod protocol;
+#[cfg(target_os = "linux")]
+mod udmabuf;
 mod virtio_gpu;
 mod worker;
 

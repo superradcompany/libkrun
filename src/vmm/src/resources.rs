@@ -302,6 +302,9 @@ pub struct VmResources {
     /// Construct untouched anonymous RAM for an eager restore, excluding cold-boot writes.
     #[cfg(not(feature = "tee"))]
     pub zeroed_restore_memory: bool,
+    /// Back guest RAM with a `MAP_SHARED` `F_SEAL_SHRINK` `memfd` (Linux single-instance VMs).
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    pub shared_memory_backing: bool,
     /// The vCpu and memory configuration for this microVM.
     vm_config: VmConfig,
     /// Resolved host logical processor for every possible vCPU thread.
@@ -422,6 +425,8 @@ impl Default for VmResources {
             private_memory_boot: false,
             #[cfg(not(feature = "tee"))]
             zeroed_restore_memory: false,
+            #[cfg(all(target_os = "linux", not(feature = "tee")))]
+            shared_memory_backing: false,
             vm_config: VmConfig::default(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             vcpu_affinity: None,

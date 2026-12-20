@@ -47,6 +47,8 @@ mod metrics;
 /// Host nested virtualization support shared by the C and Rust APIs.
 pub mod nested_virt;
 pub mod private_memory;
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+mod shared_memory;
 #[cfg(unix)]
 mod terminal;
 #[cfg(target_os = "windows")]

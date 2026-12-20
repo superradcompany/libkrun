@@ -397,7 +397,7 @@ impl Worker {
             }
             GpuCommand::GetCapsetInfo(info) => virtio_gpu.get_capset_info(info.capset_index),
             GpuCommand::GetCapset(info) => {
-                virtio_gpu.get_capset(info.capset_id, info.capset_version)
+                virtio_gpu.get_capset(info.capset_id, info.capset_version, mem)
             }
 
             GpuCommand::CtxCreate(info) => {

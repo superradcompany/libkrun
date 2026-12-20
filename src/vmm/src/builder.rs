@@ -170,6 +170,9 @@ pub enum StartMicrovmError {
     NestedVirtualization(io::Error),
     /// Invalid or unsupported private guest-memory backing.
     PrivateMemoryBacking(io::Error),
+    /// Invalid or unsupported shared guest-memory backing.
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    SharedMemoryBacking(io::Error),
     /// Unable to attach block device to Vmm.
     AttachBlockDevice(io::Error),
     #[cfg(target_os = "macos")]
@@ -424,6 +427,10 @@ impl Display for StartMicrovmError {
             NestedVirtualization(ref error) => write!(f, "Nested virtualization: {error}"),
             PrivateMemoryBacking(ref err) => {
                 write!(f, "Cannot install private memory backing: {err}")
+            }
+            #[cfg(all(target_os = "linux", not(feature = "tee")))]
+            SharedMemoryBacking(ref err) => {
+                write!(f, "Cannot install shared memory backing: {err}")
             }
             HostMemoryPolicy(ref err) => {
                 write!(f, "Cannot apply host memory policy: {err}")
@@ -2897,6 +2904,18 @@ fn create_guest_memory_with_placement(
         )));
     }
 
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    if vm_resources.shared_memory_backing
+        && (vm_resources.private_memory_backing.is_some()
+            || vm_resources.private_memory_boot
+            || vm_resources.numa_topology.is_some())
+    {
+        return Err(StartMicrovmError::SharedMemoryBacking(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared memfd guest RAM cannot be combined with private memory backing or NUMA placement",
+        )));
+    }
+
     let mem_size = mem_size << 20;
 
     #[cfg(not(feature = "efi"))]
@@ -3046,12 +3065,26 @@ fn create_guest_memory_with_placement(
     #[cfg(not(feature = "tee"))]
     let (guest_mem, mut memory_placement) = if let Some(topology) = &vm_resources.numa_topology {
         create_numa_guest_memory(&arch_mem_regions, &numa_managed_regions, topology)?
-    } else {
+    } else if vm_resources.private_memory_boot {
         (
-            GuestMemoryMmap::from_ranges(&arch_mem_regions)
-                .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?,
+            crate::private_memory::PrivateMemoryBacking::zeroed(&arch_mem_regions)
+                .and_then(|backing| backing.map(&arch_mem_regions))
+                .map_err(StartMicrovmError::PrivateMemoryBacking)?,
             MemoryPlacementState::inherited(),
         )
+    } else {
+        #[cfg(target_os = "linux")]
+        let mem = if vm_resources.shared_memory_backing && !vm_resources.zeroed_restore_memory {
+            crate::shared_memory::allocate_shared_guest_memory(&arch_mem_regions)
+                .map_err(StartMicrovmError::SharedMemoryBacking)?
+        } else {
+            GuestMemoryMmap::from_ranges(&arch_mem_regions)
+                .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mem = GuestMemoryMmap::from_ranges(&arch_mem_regions)
+            .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?;
+        (mem, MemoryPlacementState::inherited())
     };
     #[cfg(feature = "tee")]
     let (guest_mem, memory_placement) = (
@@ -3059,15 +3092,6 @@ fn create_guest_memory_with_placement(
             .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?,
         MemoryPlacementState::inherited(),
     );
-
-    #[cfg(not(feature = "tee"))]
-    let guest_mem = if vm_resources.private_memory_boot {
-        crate::private_memory::PrivateMemoryBacking::zeroed(&arch_mem_regions)
-            .and_then(|backing| backing.map(&arch_mem_regions))
-            .map_err(StartMicrovmError::PrivateMemoryBacking)?
-    } else {
-        guest_mem
-    };
 
     let (guest_mem, entry_addr, initrd_config, cmdline) =
         load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
@@ -3117,8 +3141,19 @@ fn create_guest_memory_with_placement(
             memory_placement = placement;
             fresh
         } else {
-            GuestMemoryMmap::from_ranges(&expected)
-                .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?
+            #[cfg(target_os = "linux")]
+            if vm_resources.shared_memory_backing {
+                crate::shared_memory::allocate_shared_guest_memory(&expected)
+                    .map_err(StartMicrovmError::SharedMemoryBacking)?
+            } else {
+                GuestMemoryMmap::from_ranges(&expected)
+                    .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                GuestMemoryMmap::from_ranges(&expected)
+                    .map_err(StartMicrovmError::GuestMemoryMmapFromRanges)?
+            }
         }
     } else {
         guest_mem

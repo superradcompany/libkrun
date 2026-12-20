@@ -656,8 +656,31 @@ impl RutabagaComponent for VirglRenderer {
         resource_id: u32,
         resource_create_blob: ResourceCreateBlob,
         mut iovec_opt: Option<Vec<RutabagaIovec>>,
-        _handle_opt: Option<RutabagaHandle>,
+        handle_opt: Option<RutabagaHandle>,
     ) -> RutabagaResult<RutabagaResource> {
+        // Externally created guest-memory handles (e.g. host `/dev/udmabuf` dmabufs) bypass
+        // virglrenderer at creation time and are lazily imported via `import_resource()` only if
+        // later attached to a 3D context.
+        if resource_create_blob.blob_mem == RUTABAGA_BLOB_MEM_GUEST && handle_opt.is_some() {
+            return Ok(RutabagaResource {
+                resource_id,
+                handle: handle_opt.map(Arc::new),
+                blob: true,
+                blob_mem: resource_create_blob.blob_mem,
+                blob_flags: resource_create_blob.blob_flags,
+                map_info: None,
+                #[cfg(target_os = "macos")]
+                map_ptr: None,
+                info_2d: None,
+                info_3d: None,
+                vulkan_info: None,
+                backing_iovecs: iovec_opt,
+                component_mask: 0,
+                size: resource_create_blob.size,
+                mapping: None,
+            });
+        }
+
         #[cfg(feature = "virgl_renderer_next")]
         {
             let mut iovec_ptr = null_mut();

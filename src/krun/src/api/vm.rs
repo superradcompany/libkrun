@@ -434,6 +434,16 @@ impl Vm {
         self.vmr.private_memory_boot = enabled;
     }
 
+    /// Back guest RAM with a `MAP_SHARED` `memfd` sealed with `F_SEAL_SHRINK`.
+    ///
+    /// Intended for single-instance VMs whose guest RAM pages may be exported via host
+    /// `/dev/udmabuf`. Incompatible with `set_private_memory_backing`, `set_private_memory_boot`,
+    /// and NUMA placement.
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    pub fn set_shared_memory_backing(&mut self, enabled: bool) {
+        self.vmr.shared_memory_backing = enabled;
+    }
+
     /// Supplies one destination-recreated virtio device state for construction-only restore.
     ///
     /// Device restores run after memory and execution reconstruction but before the first guest

@@ -328,6 +328,10 @@ pub fn calculate_capset_names(capset_mask: u64) -> Vec<String> {
         .collect()
 }
 
+fn is_shareable_guest_dmabuf(resource: &RutabagaResource) -> bool {
+    resource.blob_mem == RUTABAGA_BLOB_MEM_GUEST && resource.handle.is_some()
+}
+
 fn calculate_component(component_mask: u8) -> RutabagaResult<RutabagaComponentType> {
     if component_mask.count_ones() != 1 {
         return Err(RutabagaError::SpecViolation("can't infer single component"));
@@ -639,7 +643,9 @@ impl Rutabaga {
             .get_mut(&resource_id)
             .ok_or(RutabagaError::InvalidResourceId)?;
 
-        component.detach_backing(resource_id);
+        if (resource.component_mask & (1 << (self.default_component as u8))) != 0 {
+            component.detach_backing(resource_id);
+        }
         resource.backing_iovecs = None;
         Ok(())
     }
@@ -651,11 +657,19 @@ impl Rutabaga {
             .get_mut(&self.default_component)
             .ok_or(RutabagaError::InvalidComponent)?;
 
-        self.resources
+        let resource = self
+            .resources
             .remove(&resource_id)
             .ok_or(RutabagaError::InvalidResourceId)?;
 
-        component.unref_resource(resource_id);
+        if (resource.component_mask & (1 << (self.default_component as u8))) != 0 {
+            component.unref_resource(resource_id);
+        }
+        for ctx in self.contexts.values_mut() {
+            if ctx.component_type() == RutabagaComponentType::CrossDomain {
+                ctx.detach(&resource);
+            }
+        }
         Ok(())
     }
 
@@ -760,7 +774,17 @@ impl Rutabaga {
             }
         };
 
+        let auto_attach = is_shareable_guest_dmabuf(&resource);
         self.resources.insert(resource_id, resource);
+        if auto_attach {
+            if let Some(res) = self.resources.get_mut(&resource_id) {
+                for ctx in self.contexts.values_mut() {
+                    if ctx.component_type() == RutabagaComponentType::CrossDomain {
+                        ctx.attach(res);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -972,12 +996,19 @@ impl Rutabaga {
             return Err(RutabagaError::InvalidContextId);
         }
 
-        let ctx = component.create_context(
+        let mut ctx = component.create_context(
             ctx_id,
             context_init,
             context_name,
             self.fence_handler.clone(),
         )?;
+        if ctx.component_type() == RutabagaComponentType::CrossDomain {
+            for res in self.resources.values_mut() {
+                if is_shareable_guest_dmabuf(res) {
+                    ctx.attach(res);
+                }
+            }
+        }
         self.contexts.insert(ctx_id, ctx);
         Ok(())
     }
@@ -1383,5 +1414,54 @@ mod tests {
         );
         // NOTE: We attached an backing iovec, but it should be gone post-restore.
         assert!(rutabaga_resource.backing_iovecs.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shareable_guest_dmabuf_auto_attaches_and_detaches_on_cross_domain() {
+        use crate::rutabaga_os::SafeDescriptor;
+        use std::sync::Arc;
+
+        let mut rutabaga = RutabagaBuilder::new(
+            RutabagaComponentType::CrossDomain,
+            0,
+            1 << RUTABAGA_CAPSET_CROSS_DOMAIN,
+        )
+        .build(RutabagaHandler::new(|_| {}), None)
+        .unwrap();
+        rutabaga
+            .create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, None)
+            .unwrap();
+
+        let fd = std::fs::File::open("/dev/null").unwrap();
+        let handle = RutabagaHandle {
+            os_handle: SafeDescriptor::from(fd),
+            handle_type: RUTABAGA_MEM_HANDLE_TYPE_DMABUF,
+        };
+        let blob = ResourceCreateBlob {
+            blob_mem: RUTABAGA_BLOB_MEM_GUEST,
+            blob_flags: RUTABAGA_BLOB_FLAG_USE_SHAREABLE,
+            blob_id: 0,
+            size: 4096,
+        };
+        rutabaga
+            .resource_create_blob(0, 7, blob, None, Some(handle))
+            .unwrap();
+        // A context created after the resource also sees it attached.
+        rutabaga
+            .create_context(2, RUTABAGA_CAPSET_CROSS_DOMAIN, None)
+            .unwrap();
+        // Both contexts hold a cloned Arc reference to the exported dmabuf handle (1 in
+        // `rutabaga.resources` + 1 per cross-domain context).
+        assert_eq!(
+            Arc::strong_count(rutabaga.resources.get(&7).unwrap().handle.as_ref().unwrap()),
+            3
+        );
+        // Unref cleanly detaches from all cross-domain contexts, releasing the handle refs.
+        let handle_weak =
+            Arc::downgrade(rutabaga.resources.get(&7).unwrap().handle.as_ref().unwrap());
+        rutabaga.unref_resource(7).unwrap();
+        assert!(!rutabaga.resources.contains_key(&7));
+        assert_eq!(handle_weak.strong_count(), 0);
     }
 }

@@ -11,8 +11,11 @@ use super::super::Queue as VirtQueue;
 use super::protocol::GpuResponse::*;
 use super::protocol::{
     GpuResponse, GpuResponsePlaneInfo, VirtioGpuResult, VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE,
-    VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_MAX_SCANOUTS,
+    VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, VIRTIO_GPU_BLOB_MEM_GUEST, VIRTIO_GPU_BLOB_MEM_HOST3D,
+    VIRTIO_GPU_MAX_SCANOUTS,
 };
+#[cfg(target_os = "linux")]
+use super::udmabuf::{guest_memory_supports_udmabuf, HostUdmabufDriver};
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", not(feature = "virgl_resource_map2"))
@@ -35,8 +38,9 @@ use rutabaga_gfx::{
 };
 #[cfg(target_os = "linux")]
 use rutabaga_gfx::{
-    RUTABAGA_CHANNEL_TYPE_PW, RUTABAGA_CHANNEL_TYPE_X11, RUTABAGA_MAP_ACCESS_MASK,
-    RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW, RUTABAGA_MAP_ACCESS_WRITE,
+    RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_CHANNEL_TYPE_PW, RUTABAGA_CHANNEL_TYPE_X11,
+    RUTABAGA_MAP_ACCESS_MASK, RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW,
+    RUTABAGA_MAP_ACCESS_WRITE,
 };
 #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
 use rutabaga_gfx::{RUTABAGA_MEM_HANDLE_TYPE_DMABUF, RUTABAGA_MEM_HANDLE_TYPE_SHM};
@@ -296,6 +300,8 @@ pub struct VirtioGpu {
     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackendInstance,
+    #[cfg(target_os = "linux")]
+    udmabuf: Option<Option<HostUdmabufDriver>>,
 }
 
 #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
@@ -507,6 +513,8 @@ impl VirtioGpu {
             display_backend,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             map_sender,
+            #[cfg(target_os = "linux")]
+            udmabuf: None,
         }
     }
 
@@ -875,10 +883,45 @@ impl VirtioGpu {
         })
     }
 
-    /// Gets a capset from rutabaga.
-    pub fn get_capset(&self, capset_id: u32, version: u32) -> VirtioGpuResult {
-        let capset = self.rutabaga.get_capset(capset_id, version)?;
+    /// Gets a capset from rutabaga, advertising host guest-udmabuf support on
+    /// `RUTABAGA_CAPSET_CROSS_DOMAIN` (`supports_dmabuf |= 1 << 1`) when host `/dev/udmabuf`
+    /// is accessible and `mem` contains `MAP_SHARED` + `F_SEAL_SHRINK` guest RAM.
+    pub fn get_capset(
+        &mut self,
+        capset_id: u32,
+        version: u32,
+        mem: &GuestMemoryMmap,
+    ) -> VirtioGpuResult {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut capset = self.rutabaga.get_capset(capset_id, version)?;
+        #[cfg(target_os = "linux")]
+        if capset_id == RUTABAGA_CAPSET_CROSS_DOMAIN
+            && capset.len() >= 12
+            && self.ensure_udmabuf().is_some()
+            && guest_memory_supports_udmabuf(mem)
+        {
+            let cur = u32::from_ne_bytes([capset[8], capset[9], capset[10], capset[11]]);
+            // Bit 1 of CrossDomainCapabilities.supports_dmabuf indicates host `/dev/udmabuf`
+            // can export validated `VIRTIO_GPU_BLOB_MEM_GUEST` ranges as dmabufs.
+            let updated = cur | (1 << 1);
+            capset[8..12].copy_from_slice(&updated.to_ne_bytes());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = mem;
         Ok(OkCapset(capset))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_udmabuf(&mut self) -> Option<&HostUdmabufDriver> {
+        self.udmabuf
+            .get_or_insert_with(|| match HostUdmabufDriver::open() {
+                Ok(drv) => Some(drv),
+                Err(e) => {
+                    debug!("virtio_gpu: host /dev/udmabuf unavailable: {e}");
+                    None
+                }
+            })
+            .as_ref()
     }
 
     /// Creates a rutabaga context.
@@ -965,13 +1008,48 @@ impl VirtioGpu {
         mem: &GuestMemoryMmap,
     ) -> VirtioGpuResult {
         let mut rutabaga_iovecs = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut guest_handle = None;
 
-        if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
-            warn!("virtio_gpu: VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE unsupported");
-            return Err(ErrUnspec);
+        let explicit_guest_handle =
+            resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0;
+        let shareable_guest_blob = resource_create_blob.blob_mem == VIRTIO_GPU_BLOB_MEM_GUEST
+            && (resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE) != 0;
+
+        if explicit_guest_handle || shareable_guest_blob {
+            if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_GUEST {
+                return Err(ErrInvalidParameter);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let export_res = self
+                    .ensure_udmabuf()
+                    .ok_or_else(|| "host /dev/udmabuf is unavailable".to_owned())
+                    .and_then(|udmabuf| {
+                        udmabuf.create_guest_dmabuf(mem, &vecs, resource_create_blob.size)
+                    });
+                match export_res {
+                    Ok(handle) => guest_handle = Some(handle),
+                    Err(reason) => {
+                        if explicit_guest_handle {
+                            warn!("virtio_gpu: CREATE_GUEST_HANDLE rejected: {reason}");
+                        } else {
+                            debug!("virtio_gpu: shareable guest blob udmabuf export rejected: {reason}");
+                        }
+                        return Err(ErrUnspec);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if explicit_guest_handle {
+                warn!(
+                    "virtio_gpu: VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE unsupported on this OS"
+                );
+                return Err(ErrUnspec);
+            }
         }
 
-        if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
+        if guest_handle.is_none() && resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
             rutabaga_iovecs =
                 Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);
         }
@@ -981,7 +1059,7 @@ impl VirtioGpu {
             resource_id,
             resource_create_blob,
             rutabaga_iovecs,
-            None,
+            guest_handle,
         )?;
 
         let resource = VirtioGpuResource::new(resource_id, 0, 0, None, resource_create_blob.size);

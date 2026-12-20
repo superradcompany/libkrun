@@ -1316,20 +1316,20 @@ impl RutabagaContext for CrossDomainContext {
     }
 
     fn attach(&mut self, resource: &mut RutabagaResource) {
-        if resource.blob_mem == RUTABAGA_BLOB_MEM_GUEST {
+        if let Some(ref handle) = resource.handle {
+            self.context_resources.lock().unwrap().insert(
+                resource.resource_id,
+                CrossDomainResource {
+                    handle: Some(handle.clone()),
+                    backing_iovecs: resource.backing_iovecs.take(),
+                },
+            );
+        } else if resource.blob_mem == RUTABAGA_BLOB_MEM_GUEST {
             self.context_resources.lock().unwrap().insert(
                 resource.resource_id,
                 CrossDomainResource {
                     handle: None,
                     backing_iovecs: resource.backing_iovecs.take(),
-                },
-            );
-        } else if let Some(ref handle) = resource.handle {
-            self.context_resources.lock().unwrap().insert(
-                resource.resource_id,
-                CrossDomainResource {
-                    handle: Some(handle.clone()),
-                    backing_iovecs: None,
                 },
             );
         }
@@ -1395,7 +1395,7 @@ impl RutabagaComponent for CrossDomain {
         resource_id: u32,
         resource_create_blob: ResourceCreateBlob,
         iovec_opt: Option<Vec<RutabagaIovec>>,
-        _handle_opt: Option<RutabagaHandle>,
+        handle_opt: Option<RutabagaHandle>,
     ) -> RutabagaResult<RutabagaResource> {
         if resource_create_blob.blob_mem != RUTABAGA_BLOB_MEM_GUEST
             && resource_create_blob.blob_flags != RUTABAGA_BLOB_FLAG_USE_MAPPABLE
@@ -1407,7 +1407,7 @@ impl RutabagaComponent for CrossDomain {
 
         Ok(RutabagaResource {
             resource_id,
-            handle: None,
+            handle: handle_opt.map(Arc::new),
             blob: true,
             blob_mem: resource_create_blob.blob_mem,
             blob_flags: resource_create_blob.blob_flags,
