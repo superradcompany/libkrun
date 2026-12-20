@@ -695,7 +695,9 @@ impl VmBuilder {
 
         // Apply console configuration
         if let Some(output) = self.console.output {
-            vmr.console_output = Some(output);
+            vmr.set_console_output(output);
+        } else if self.console.output_to_log {
+            vmr.set_console_output_to_log(true);
         }
 
         #[cfg(feature = "snd")]

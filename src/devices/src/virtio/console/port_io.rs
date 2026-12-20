@@ -895,8 +895,22 @@ impl PortOutputLog {
         Self::default()
     }
 
+    fn level_for_line(line: &str) -> Level {
+        if line.contains("Kernel panic")
+            || line.contains("BUG:")
+            || line.contains("Oops:")
+            || line.contains("Call Trace:")
+        {
+            Level::Error
+        } else {
+            Level::Info
+        }
+    }
+
     fn force_flush(&mut self) {
-        log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "[missing newline]{}", String::from_utf8_lossy(&self.buf));
+        let line = String::from_utf8_lossy(&self.buf);
+        let level = Self::level_for_line(&line);
+        log::log!(target: PortOutputLog::LOG_TARGET, level, "[missing newline]{line}");
         self.buf.clear();
     }
 }
@@ -908,7 +922,9 @@ impl PortOutput for PortOutputLog {
         let mut start = 0;
         for (i, ch) in self.buf.iter().cloned().enumerate() {
             if ch == b'\n' {
-                log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "{}", String::from_utf8_lossy(&self.buf[start..i]));
+                let line = String::from_utf8_lossy(&self.buf[start..i]);
+                let level = Self::level_for_line(&line);
+                log::log!(target: PortOutputLog::LOG_TARGET, level, "{line}");
                 start = i + 1;
             }
         }

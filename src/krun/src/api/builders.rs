@@ -303,6 +303,7 @@ pub enum NetConfig {
 #[derive(Default)]
 pub struct ConsoleBuilder {
     pub(crate) output: Option<PathBuf>,
+    pub(crate) output_to_log: bool,
     pub(crate) ports: Vec<PortConfig>,
     pub(crate) disable_implicit: bool,
     #[cfg(feature = "snd")]
@@ -1145,6 +1146,18 @@ impl ConsoleBuilder {
     /// Set the path to send console output.
     pub fn output(mut self, path: impl AsRef<Path>) -> Self {
         self.output = Some(path.as_ref().to_path_buf());
+        self.output_to_log = false;
+        self
+    }
+
+    /// Route the implicit `hvc0` console to a single log-backed port (`PortOutputLog`) without
+    /// attaching `krun-stdin`/`krun-stdout`/`krun-stderr` pipe ports or inspecting host `isatty()`.
+    ///
+    /// Keeps the virtio-console port topology identical to [`Self::output`] across snapshot
+    /// capture and restore regardless of whether the host VMM's stdio is a TTY, pipe, or socket.
+    pub fn output_to_log(mut self) -> Self {
+        self.output = None;
+        self.output_to_log = true;
         self
     }
 
@@ -1771,6 +1784,19 @@ mod tests {
         assert_eq!(builder.configs[0].rate_limiters.rx, Some(limiter.clone()));
         assert_eq!(builder.configs[0].rate_limiters.tx, Some(limiter));
         assert!(builder.configs[1].rate_limiters.is_empty());
+    }
+
+    #[test]
+    fn console_builder_output_to_log_clears_file_output() {
+        let builder = ConsoleBuilder::new()
+            .output("/tmp/console.log")
+            .output_to_log();
+        assert!(builder.output.is_none());
+        assert!(builder.output_to_log);
+
+        let reverted = builder.output("/tmp/console2.log");
+        assert_eq!(reverted.output, Some(PathBuf::from("/tmp/console2.log")));
+        assert!(!reverted.output_to_log);
     }
 
     #[cfg(target_os = "windows")]
