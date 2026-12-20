@@ -16,7 +16,7 @@ use super::muxer_rxq::MuxerRxQ;
 use super::packet::VsockPacket;
 #[cfg(unix)]
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr};
-use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate, RecvPkt};
+use super::proxy::{PendingWriteBudget, Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate, RecvPkt};
 use super::{VsockConnectState, VsockNotifier, VsockPollable, VsockShutdown, VsockStreamBackend};
 
 //--------------------------------------------------------------------------------------------------
@@ -45,6 +45,13 @@ pub struct CustomStreamProxy {
     last_tx_cnt_sent: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
     pending_write: VecDeque<u8>,
+    tx_budget: PendingWriteBudget,
+}
+
+impl Drop for CustomStreamProxy {
+    fn drop(&mut self) {
+        self.tx_budget.release(self.pending_write.len());
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -64,6 +71,7 @@ impl CustomStreamProxy {
         mem: GuestMemoryMmap,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
+        tx_budget: PendingWriteBudget,
     ) -> io::Result<Self> {
         let status = match backend.connect_state()? {
             VsockConnectState::Connecting => ProxyStatus::Connecting,
@@ -89,6 +97,7 @@ impl CustomStreamProxy {
             last_tx_cnt_sent: Wrapping(0),
             rx_cnt: Wrapping(0),
             pending_write: VecDeque::new(),
+            tx_budget,
         })
     }
 
@@ -313,6 +322,7 @@ impl CustomStreamProxy {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                 Ok(written) if written <= buf.len() => {
                     self.pending_write.drain(..written);
+                    self.tx_budget.release(written);
                     self.tx_cnt += Wrapping(written as u32);
                     total_written += written;
                 }
@@ -423,7 +433,11 @@ impl Proxy for CustomStreamProxy {
 
     #[cfg(unix)]
     fn connect(&mut self, _pkt: &VsockPacket, _req: TsiConnectReq) -> ProxyUpdate {
-        unreachable!("custom streams do not implement TSI connect")
+        warn!(
+            "custom stream proxy received unexpected TSI connect: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     fn confirm_connect(&mut self, pkt: &VsockPacket) -> Option<ProxyUpdate> {
@@ -439,7 +453,10 @@ impl Proxy for CustomStreamProxy {
 
     #[cfg(unix)]
     fn getpeername(&mut self, _pkt: &VsockPacket) {
-        unreachable!("custom streams do not implement TSI getpeername")
+        warn!(
+            "custom stream proxy received unexpected TSI getpeername: id={}",
+            self.id
+        );
     }
 
     fn sendmsg(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
@@ -461,7 +478,9 @@ impl Proxy for CustomStreamProxy {
             self.fail(&mut update, "custom vsock backend write failed", &err);
             return update;
         }
-        if buf.len() > defs::CONN_TX_BUF_SIZE.saturating_sub(self.pending_write.len()) {
+        if buf.len() > defs::CONN_TX_BUF_SIZE.saturating_sub(self.pending_write.len())
+            || !self.tx_budget.try_reserve(buf.len())
+        {
             let err = io::Error::new(
                 io::ErrorKind::InvalidData,
                 "guest exceeded the custom vsock stream receive window",
@@ -484,7 +503,11 @@ impl Proxy for CustomStreamProxy {
 
     #[cfg(unix)]
     fn sendto_addr(&mut self, _req: TsiSendtoAddr) -> ProxyUpdate {
-        unreachable!("custom streams do not implement TSI sendto")
+        warn!(
+            "custom stream proxy received unexpected TSI sendto: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     #[cfg(unix)]
@@ -494,12 +517,20 @@ impl Proxy for CustomStreamProxy {
         _req: TsiListenReq,
         _host_port_map: &Option<HashMap<u16, u16>>,
     ) -> ProxyUpdate {
-        unreachable!("custom streams do not implement TSI listen")
+        warn!(
+            "custom stream proxy received unexpected TSI listen: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     #[cfg(unix)]
     fn accept(&mut self, _req: TsiAcceptReq) -> ProxyUpdate {
-        unreachable!("custom streams do not implement TSI accept")
+        warn!(
+            "custom stream proxy received unexpected TSI accept: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     fn update_peer_credit(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
@@ -724,6 +755,7 @@ mod tests {
             mem,
             Arc::new(Mutex::new(VirtQueue::new(256))),
             Arc::new(Mutex::new(MuxerRxQ::new())),
+            PendingWriteBudget::new(defs::MAX_TOTAL_TX_BUF_BYTES),
         )
         .unwrap()
     }
@@ -1176,6 +1208,7 @@ mod tests {
                         mem.clone(),
                         Arc::new(Mutex::new(queue)),
                         Arc::new(Mutex::new(MuxerRxQ::new())),
+                        PendingWriteBudget::new(defs::MAX_TOTAL_TX_BUF_BYTES),
                     )
                     .unwrap();
                     proxy.peer_buf_alloc = if pause == "credit" {

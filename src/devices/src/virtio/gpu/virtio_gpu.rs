@@ -488,6 +488,10 @@ impl VirtioGpu {
         resource: VirtioGpuResource,
         output: &mut [u8],
     ) -> VirtioGpuResult {
+        let stride = resource
+            .width
+            .checked_mul(ResourceFormat::BYTES_PER_PIXEL as u32)
+            .ok_or(ErrInvalidParameter)?;
         let transfer = Transfer3D {
             x: 0,
             y: 0,
@@ -496,15 +500,14 @@ impl VirtioGpu {
             h: resource.height,
             d: 1,
             level: 0,
-            stride: resource.width * ResourceFormat::BYTES_PER_PIXEL as u32,
+            stride,
             layer_stride: 0,
             offset: 0,
         };
 
         rutabaga
             .transfer_read(0, resource.id, transfer, Some(IoSliceMut::new(output)))
-            .map_err(|e| format!("{e}"))
-            .unwrap();
+            .map_err(ErrRutabaga)?;
 
         Ok(OkNoData)
     }

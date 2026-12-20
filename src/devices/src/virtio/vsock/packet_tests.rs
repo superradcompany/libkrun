@@ -50,7 +50,7 @@ fn fragmented_tx_payload_survives_packet_move_and_excludes_tail() {
 }
 
 #[test]
-fn contiguous_tx_keeps_guest_backing() {
+fn contiguous_tx_keeps_guest_backing_and_clamps_buf_to_payload_len() {
     let mem = memory();
     header(&mem, 2);
     descriptor(&mem, 1, 0x3000, 8, 0, 0);
@@ -58,6 +58,49 @@ fn contiguous_tx_keeps_guest_backing() {
     let pkt = packet(&mem).unwrap();
     assert!(pkt.tx_payload.is_none());
     assert_eq!(pkt.payload().unwrap(), b"ab");
+    // `buf()` must never expose trailing bytes beyond `hdr.len`.
+    assert_eq!(pkt.buf().unwrap(), b"ab");
+    assert_eq!(pkt.buf_size, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn tsi_parsers_reject_truncated_and_malformed_payloads() {
+    let mem = memory();
+    // 0-byte payload
+    header(&mem, 0);
+    let pkt = packet(&mem).unwrap();
+    assert!(pkt.read_proxy_create().is_none());
+    assert!(pkt.read_connect_req().is_none());
+    assert!(pkt.read_getname_req().is_none());
+    assert!(pkt.read_sendto_addr().is_none());
+    assert!(pkt.read_listen_req().is_none());
+    assert!(pkt.read_accept_req().is_none());
+    assert!(pkt.read_release_req().is_none());
+    assert!(pkt.inet_port().is_none());
+    assert!(pkt.inet_addr().is_none());
+    assert!(pkt.unix_path().is_none());
+
+    // 4-byte payload with no NUL terminator
+    header(&mem, 4);
+    descriptor(&mem, 1, 0x3000, 4, 0, 0);
+    mem.write_slice(b"ABCD", GuestAddress(0x3000)).unwrap();
+    let pkt = packet(&mem).unwrap();
+    assert!(pkt.read_proxy_create().is_none());
+    assert!(pkt.read_connect_req().is_none());
+    assert!(pkt.read_sendto_addr().is_none());
+    assert!(pkt.read_listen_req().is_none());
+    assert!(pkt.unix_path().is_none());
+
+    // Oversized addr_len inside TsiConnectReq (> payload and > sockaddr_storage)
+    let mut connect_bytes = vec![0u8; 64];
+    connect_bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    header(&mem, connect_bytes.len() as u32);
+    descriptor(&mem, 1, 0x3000, connect_bytes.len() as u32, 0, 0);
+    mem.write_slice(&connect_bytes, GuestAddress(0x3000))
+        .unwrap();
+    let pkt = packet(&mem).unwrap();
+    assert!(pkt.read_connect_req().is_none());
 }
 
 #[test]

@@ -83,6 +83,7 @@ impl Unixstream {
 
         if !block_until_has_data {
             match recv(self.fd.as_raw_fd(), buf, flags) {
+                Ok(0) => return Err(ReadError::Internal(nix::Error::ECONNRESET)),
                 Ok(size) => bytes_read += size,
                 #[allow(unreachable_patterns)]
                 Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
@@ -105,6 +106,7 @@ impl Unixstream {
                     continue;
                 }
                 Err(e) => return Err(ReadError::Internal(e)),
+                Ok(0) => return Err(ReadError::Internal(nix::Error::ECONNRESET)),
                 Ok(size) => {
                     bytes_read += size;
                     //log::trace!("proxy recv {}/{}", bytes_read, buf.len());
@@ -160,8 +162,14 @@ impl NetBackend for Unixstream {
         }
 
         let hdr_len = write_virtio_net_hdr(buf);
-        let buf = &mut buf[hdr_len..];
+        let buf = buf
+            .get_mut(hdr_len..)
+            .ok_or(ReadError::Internal(nix::Error::EMSGSIZE))?;
         let frame_length = self.expecting_frame_length as usize;
+        if frame_length == 0 || frame_length > buf.len() {
+            self.expecting_frame_length = 0;
+            return Err(ReadError::Internal(nix::Error::EMSGSIZE));
+        }
         self.read_loop(&mut buf[..frame_length], false)?;
         self.expecting_frame_length = 0;
         log::trace!("Read eth frame from network proxy: {frame_length} bytes");
@@ -218,5 +226,43 @@ impl NetBackend for Unixstream {
 
     fn raw_socket_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn read_frame_handles_eof_and_oversized_frame_length_without_panic_or_spin() {
+        // 1. Peer closes immediately -> returns ECONNRESET instead of infinite loop.
+        let (a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        let mut backend = Unixstream::new(a.into());
+        let mut buf = vec![0u8; 64];
+        assert!(matches!(
+            backend.read_frame(&mut buf),
+            Err(ReadError::Internal(nix::Error::ECONNRESET))
+        ));
+
+        // 2. Oversized 4-byte length prefix (> buf.len()) -> returns EMSGSIZE without panic.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(&0xFFFF_FFFFu32.to_be_bytes()).unwrap();
+        let mut backend = Unixstream::new(a.into());
+        assert!(matches!(
+            backend.read_frame(&mut buf),
+            Err(ReadError::Internal(nix::Error::EMSGSIZE))
+        ));
+
+        // 3. Zero length prefix -> returns EMSGSIZE without spinning.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(&0u32.to_be_bytes()).unwrap();
+        let mut backend = Unixstream::new(a.into());
+        assert!(matches!(
+            backend.read_frame(&mut buf),
+            Err(ReadError::Internal(nix::Error::EMSGSIZE))
+        ));
     }
 }

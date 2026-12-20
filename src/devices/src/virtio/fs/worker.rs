@@ -167,9 +167,10 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
         }
 
         loop {
-            self.queues[queue_index]
-                .disable_notification(&self.mem)
-                .unwrap();
+            if let Err(e) = self.queues[queue_index].disable_notification(&self.mem) {
+                error!("virtio-fs: failed to disable queue notifications: {e:?}");
+                break;
+            }
 
             if self.process_queue(queue_index) {
                 // Re-enable guest notification before returning ownership. The queue cursors are
@@ -178,11 +179,13 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                 return;
             }
 
-            if !self.queues[queue_index]
-                .enable_notification(&self.mem)
-                .unwrap()
-            {
-                break;
+            match self.queues[queue_index].enable_notification(&self.mem) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    error!("virtio-fs: failed to enable queue notifications: {e:?}");
+                    break;
+                }
             }
         }
     }
@@ -203,12 +206,32 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
             let Some(head) = queue.pop(&self.mem) else {
                 return false;
             };
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
+            let reader = match Reader::new(&self.mem, head.clone()).map_err(FsError::QueueReader) {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("virtio-fs: invalid descriptor chain for reader: {e:?}");
+                    if let Err(err) = queue.add_used(&self.mem, head.index, 0) {
+                        error!("failed to add used elements to the queue: {err:?}");
+                    }
+                    if queue.needs_notification(&self.mem).unwrap_or(true) {
+                        self.interrupt.signal_used_queue();
+                    }
+                    continue;
+                }
+            };
+            let writer = match Writer::new(&self.mem, head.clone()).map_err(FsError::QueueWriter) {
+                Ok(w) => w,
+                Err(e) => {
+                    error!("virtio-fs: invalid descriptor chain for writer: {e:?}");
+                    if let Err(err) = queue.add_used(&self.mem, head.index, 0) {
+                        error!("failed to add used elements to the queue: {err:?}");
+                    }
+                    if queue.needs_notification(&self.mem).unwrap_or(true) {
+                        self.interrupt.signal_used_queue();
+                    }
+                    continue;
+                }
+            };
 
             let used_len = match self.server.handle_message(
                 reader,
@@ -234,7 +257,7 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                 error!("failed to add used elements to the queue: {e:?}");
             }
 
-            if queue.needs_notification(&self.mem).unwrap() {
+            if queue.needs_notification(&self.mem).unwrap_or(true) {
                 self.interrupt.signal_used_queue();
             }
         }

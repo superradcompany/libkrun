@@ -21,7 +21,6 @@ use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(target_os = "macos")]
 use std::net::{Ipv6Addr, SocketAddrV6};
-use std::os::raw::c_char;
 use std::result;
 
 #[cfg(target_os = "linux")]
@@ -295,7 +294,7 @@ impl VsockPacket {
             return Ok(pkt);
         }
 
-        pkt.buf_size = buf_desc.len as usize;
+        pkt.buf_size = payload_len;
         pkt.buf = Some(
             get_host_address(buf_desc.mem, buf_desc.addr, pkt.buf_size)
                 .map_err(VsockError::GuestMemoryMmap)?,
@@ -518,37 +517,58 @@ impl VsockPacket {
     }
 
     pub fn inet_port(&self) -> Option<u16> {
-        if self.buf_size >= 4 {
-            Some(byte_order::read_be_u16(&self.buf().unwrap()[2..]))
+        let buf = self.payload()?;
+        if buf.len() >= 4 {
+            Some(byte_order::read_be_u16(&buf[2..4]))
         } else {
             None
         }
     }
 
     pub fn inet_addr(&self) -> Option<[u8; 4]> {
-        if self.buf_size >= 8 {
-            let ptr = &self.buf().unwrap()[4];
-            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, 4) };
-            slice[0..4].try_into().ok()
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            buf[4..8].try_into().ok()
         } else {
             None
         }
     }
 
     pub fn unix_path(&self) -> Option<&str> {
-        if self.buf_size >= 108 {
-            let cstr =
-                unsafe { CStr::from_ptr(&self.buf().unwrap()[2] as *const _ as *const c_char) };
-            cstr.to_str().ok()
-        } else {
-            None
+        let buf = self.payload()?;
+        if buf.len() < 108 {
+            return None;
         }
+        let path_bytes = &buf[2..108];
+        let nul_pos = path_bytes.iter().position(|&b| b == 0)?;
+        let cstr = CStr::from_bytes_with_nul(&path_bytes[..=nul_pos]).ok()?;
+        cstr.to_str().ok()
     }
 
     #[cfg(target_os = "linux")]
     fn parse_address(buf: &[u8], addr_len: u32) -> Option<SockaddrStorage> {
+        let len = usize::try_from(addr_len).ok()?;
+        if len < std::mem::size_of::<libc::sa_family_t>()
+            || len > buf.len()
+            || len > std::mem::size_of::<libc::sockaddr_storage>()
+        {
+            return None;
+        }
+        // Copy into an aligned, zero-initialized sockaddr_storage so `from_raw` never reads
+        // past the guest-provided slice or dereferences an unaligned pointer.
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                (&mut storage as *mut libc::sockaddr_storage).cast::<u8>(),
+                len,
+            );
+        }
         let sockaddr: SockaddrStorage = unsafe {
-            SockaddrStorage::from_raw(&buf[0] as *const _ as *const sockaddr, Some(addr_len))?
+            SockaddrStorage::from_raw(
+                (&storage as *const libc::sockaddr_storage).cast::<sockaddr>(),
+                Some(addr_len),
+            )?
         };
 
         match sockaddr.family() {
@@ -570,16 +590,25 @@ impl VsockPacket {
 
     #[cfg(target_os = "macos")]
     fn parse_address(buf: &[u8], _addr_len: u32) -> Option<SockaddrStorage> {
+        if buf.len() < 2 {
+            return None;
+        }
         let family: u16 = byte_order::read_le_u16(&buf[0..2]);
 
         match family {
             defs::LINUX_AF_INET => {
+                if buf.len() < 8 {
+                    return None;
+                }
                 debug!("parse_address: AF_INET");
                 let in_port: u16 = byte_order::read_be_u16(&buf[2..4]);
                 let in_addr = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
                 Some(SocketAddrV4::new(in_addr, in_port).into())
             }
             defs::LINUX_AF_INET6 => {
+                if buf.len() < 28 {
+                    return None;
+                }
                 debug!("parse_address: AF_INET6");
                 let in_port: u16 = byte_order::read_be_u16(&buf[2..4]);
                 let flowinfo: u32 = byte_order::read_be_u32(&buf[4..8]);
@@ -608,10 +637,11 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_proxy_create(&self) -> Option<TsiProxyCreate> {
-        if self.buf_size >= 6 {
-            let peer_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[0..]);
-            let family: u16 = byte_order::read_le_u16(&self.buf().unwrap()[4..]);
-            let _type: u16 = byte_order::read_le_u16(&self.buf().unwrap()[6..]);
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let family: u16 = byte_order::read_le_u16(&buf[4..6]);
+            let _type: u16 = byte_order::read_le_u16(&buf[6..8]);
 
             Some(TsiProxyCreate {
                 peer_port,
@@ -625,10 +655,10 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_connect_req(&self) -> Option<TsiConnectReq> {
-        if self.buf_size >= 4 {
-            let buf = self.buf().unwrap();
-            let peer_port: u32 = byte_order::read_le_u32(&buf[0..]);
-            let addr_len: u32 = byte_order::read_le_u32(&buf[4..]);
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let addr_len: u32 = byte_order::read_le_u32(&buf[4..8]);
             let addr = Self::parse_address(&buf[8..], addr_len)?;
 
             Some(TsiConnectReq { peer_port, addr })
@@ -648,10 +678,11 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_getname_req(&self) -> Option<TsiGetnameReq> {
-        if self.buf_size >= 12 {
-            let peer_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[0..]);
-            let local_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[4..]);
-            let peer: u32 = byte_order::read_le_u32(&self.buf().unwrap()[8..]);
+        let buf = self.payload()?;
+        if buf.len() >= 12 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let local_port: u32 = byte_order::read_le_u32(&buf[4..8]);
+            let peer: u32 = byte_order::read_le_u32(&buf[8..12]);
             Some(TsiGetnameReq {
                 peer_port,
                 local_port,
@@ -666,13 +697,15 @@ impl VsockPacket {
     pub fn write_getname_rsp(&mut self, rsp: TsiGetnameRsp) {
         if self.buf_size >= 132 {
             if let Some(buf) = self.buf_mut() {
+                let addr_len = rsp.addr.len() as usize;
+                if addr_len > buf.len().saturating_sub(8) {
+                    return;
+                }
                 byte_order::write_le_u32(&mut buf[0..], rsp.result as u32);
                 byte_order::write_le_u32(&mut buf[4..], rsp.addr_len);
                 let addr_ptr = rsp.addr.as_ptr();
-                let slice = unsafe {
-                    std::slice::from_raw_parts(addr_ptr as *const u8, rsp.addr.len() as usize)
-                };
-                buf[8..(rsp.addr.len() + 8) as usize].copy_from_slice(slice);
+                let slice = unsafe { std::slice::from_raw_parts(addr_ptr as *const u8, addr_len) };
+                buf[8..(8 + addr_len)].copy_from_slice(slice);
 
                 // On macOS, convert BSD sockaddr (u8 sa_len + u8 sa_family) to
                 // Linux wire format (u16 sa_family). Also translate macOS AF_*
@@ -693,10 +726,10 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_sendto_addr(&self) -> Option<TsiSendtoAddr> {
-        if self.buf_size >= 4 {
-            let buf = self.buf().unwrap();
-            let peer_port: u32 = byte_order::read_le_u32(&buf[0..]);
-            let addr_len: u32 = byte_order::read_le_u32(&buf[4..]);
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let addr_len: u32 = byte_order::read_le_u32(&buf[4..8]);
             let addr = Self::parse_address(&buf[8..], addr_len)?;
 
             Some(TsiSendtoAddr { peer_port, addr })
@@ -707,12 +740,12 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_listen_req(&self) -> Option<TsiListenReq> {
-        if self.buf_size >= 12 {
-            let buf = self.buf().unwrap();
-            let peer_port: u32 = byte_order::read_le_u32(&buf[0..]);
-            let vm_port: u32 = byte_order::read_le_u32(&buf[4..]);
-            let backlog: u32 = byte_order::read_le_u32(&buf[8..]);
-            let addr_len: u32 = byte_order::read_le_u32(&buf[12..]);
+        let buf = self.payload()?;
+        if buf.len() >= 16 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let vm_port: u32 = byte_order::read_le_u32(&buf[4..8]);
+            let backlog: u32 = byte_order::read_le_u32(&buf[8..12]);
+            let addr_len: u32 = byte_order::read_le_u32(&buf[12..16]);
             let addr = Self::parse_address(&buf[16..], addr_len)?;
 
             Some(TsiListenReq {
@@ -737,9 +770,10 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_accept_req(&self) -> Option<TsiAcceptReq> {
-        if self.buf_size >= 8 {
-            let peer_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[0..]);
-            let flags: u32 = byte_order::read_le_u32(&self.buf().unwrap()[4..]);
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let flags: u32 = byte_order::read_le_u32(&buf[4..8]);
 
             Some(TsiAcceptReq { peer_port, flags })
         } else {
@@ -758,9 +792,10 @@ impl VsockPacket {
 
     #[cfg(unix)]
     pub fn read_release_req(&self) -> Option<TsiReleaseReq> {
-        if self.buf_size >= 8 {
-            let peer_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[0..]);
-            let local_port: u32 = byte_order::read_le_u32(&self.buf().unwrap()[4..]);
+        let buf = self.payload()?;
+        if buf.len() >= 8 {
+            let peer_port: u32 = byte_order::read_le_u32(&buf[0..4]);
+            let local_port: u32 = byte_order::read_le_u32(&buf[4..8]);
             Some(TsiReleaseReq {
                 peer_port,
                 local_port,

@@ -6,9 +6,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(target_os = "windows"))]
-use devices::virtio::vsock::VsockDatagramPortBackend;
 use devices::virtio::vsock::VsockPortBackend;
+#[cfg(not(target_os = "windows"))]
+use devices::virtio::vsock::{UnixPeerFilter, VsockDatagramPortBackend};
 pub use devices::virtio::TsiFlags;
 use devices::virtio::{Vsock, VsockError};
 
@@ -63,6 +63,9 @@ pub struct VsockDeviceConfig {
     pub host_port_map: Option<HashMap<u16, u16>>,
     /// An optional map of guest port to host UNIX domain sockets for IPC.
     pub unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
+    /// Optional peer acceptance filters for `unix_listen` host sockets keyed by guest port.
+    #[cfg(not(target_os = "windows"))]
+    pub unix_listen_peer_filters: HashMap<u32, UnixPeerFilter>,
     /// Optional custom in-process services keyed by host vsock port.
     pub custom_port_map: Option<HashMap<u32, Arc<dyn VsockPortBackend>>>,
     /// Optional custom message-oriented services keyed by host vsock port.
@@ -166,7 +169,7 @@ impl VsockBuilder {
         #[cfg(target_os = "windows")]
         let custom_dgram_port_map = None;
 
-        Vsock::new(
+        let mut vsock = Vsock::new(
             u64::from(cfg.guest_cid),
             cfg.host_port_map,
             cfg.unix_ipc_port_map,
@@ -174,7 +177,12 @@ impl VsockBuilder {
             custom_dgram_port_map,
             cfg.tsi_flags,
         )
-        .map_err(VsockConfigError::CreateVsockDevice)
+        .map_err(VsockConfigError::CreateVsockDevice)?;
+        #[cfg(not(target_os = "windows"))]
+        if !cfg.unix_listen_peer_filters.is_empty() {
+            vsock.set_unix_listen_peer_filters(cfg.unix_listen_peer_filters);
+        }
+        Ok(vsock)
     }
 }
 
@@ -228,6 +236,7 @@ pub(crate) mod tests {
             guest_cid: 3,
             host_port_map: None,
             unix_ipc_port_map: None,
+            unix_listen_peer_filters: HashMap::new(),
             custom_port_map: None,
             custom_dgram_port_map: None,
             tsi_flags: TsiFlags::empty(),

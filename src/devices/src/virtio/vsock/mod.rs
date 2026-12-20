@@ -43,6 +43,8 @@ pub use self::backend::{
 pub use self::defs::uapi::VIRTIO_ID_VSOCK as TYPE_VSOCK;
 pub use self::defs::TsiFlags;
 pub use self::device::Vsock;
+#[cfg(unix)]
+pub use self::unix::UnixPeerFilter;
 
 use bitflags::bitflags;
 use vm_memory::GuestMemoryError;
@@ -93,9 +95,14 @@ mod defs {
     /// Size of the muxer RX packet queue.
     pub const MUXER_RXQ_SIZE: usize = 256;
 
-    // Kernel side doesn't play nice with us supporting so many bytes
-    //pub const CONN_TX_BUF_SIZE: usize = i32::MAX as usize;
+    /// Per-connection TX receive-window / pending-write buffer cap.
     pub const CONN_TX_BUF_SIZE: usize = 8 * 1024 * 1024;
+
+    /// Hard aggregate cap on pending host-write bytes across all active vsock proxies.
+    pub const MAX_TOTAL_TX_BUF_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Hard cap on simultaneously active proxies in a vsock muxer.
+    pub const MAX_ACTIVE_PROXIES: usize = 512;
     #[cfg(unix)]
     pub const SOCK_STREAM: u16 = 1;
     #[cfg(unix)]

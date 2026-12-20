@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "net")]
 use crate::backends::net::NetBackend;
-#[cfg(not(target_os = "windows"))]
-use crate::backends::vsock::VsockDatagramPortBackend;
 use crate::backends::vsock::VsockPortBackend;
+#[cfg(not(target_os = "windows"))]
+use crate::backends::vsock::{UnixPeerFilter, VsockDatagramPortBackend};
 #[cfg(feature = "net")]
 use devices::virtio::net::rate_limit::{RateLimiterConfig, RateLimiters};
 
@@ -126,7 +126,11 @@ pub(crate) enum VsockRoute {
     #[cfg(not(target_os = "windows"))]
     UnixConnect { port: u32, path: PathBuf },
     #[cfg(not(target_os = "windows"))]
-    UnixListen { port: u32, path: PathBuf },
+    UnixListen {
+        port: u32,
+        path: PathBuf,
+        peer_filter: Option<UnixPeerFilter>,
+    },
     Custom {
         port: u32,
         backend: Arc<dyn VsockPortBackend>,
@@ -833,6 +837,24 @@ impl VsockBuilder {
         self.routes.push(VsockRoute::UnixListen {
             port,
             path: path.as_ref().to_path_buf(),
+            peer_filter: None,
+        });
+        self
+    }
+
+    /// Listen on a host Unix socket and inject only streams accepted by `peer_filter`
+    /// into guest `port`.
+    #[cfg(not(target_os = "windows"))]
+    pub fn unix_listen_with_filter(
+        mut self,
+        port: u32,
+        path: impl AsRef<Path>,
+        peer_filter: UnixPeerFilter,
+    ) -> Self {
+        self.routes.push(VsockRoute::UnixListen {
+            port,
+            path: path.as_ref().to_path_buf(),
+            peer_filter: Some(peer_filter),
         });
         self
     }

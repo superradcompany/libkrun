@@ -4,19 +4,30 @@ use super::{
 };
 
 use nix::errno::Errno;
+#[cfg(target_os = "macos")]
+use nix::fcntl::FdFlag;
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::sys::socket::{
     accept, bind, connect, getsockopt, listen, recv, send, shutdown, socket, sockopt,
     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr,
 };
+#[cfg(target_os = "linux")]
+use nix::sys::stat::{fchmod, Mode};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::num::Wrapping;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// Optional peer-acceptance filter invoked on each accepted host Unix domain
+/// socket before injecting the stream into the guest via virtio-vsock.
+///
+/// Returning `false` closes the accepted socket immediately while keeping the
+/// listener active.
+pub type UnixPeerFilter = Arc<dyn Fn(BorrowedFd<'_>) -> bool + Send + Sync>;
 
 #[cfg(target_os = "macos")]
 use super::super::linux_errno::linux_errno_raw;
@@ -24,7 +35,7 @@ use super::super::Queue as VirtQueue;
 use super::muxer::{push_packet, MuxerRx};
 use super::muxer_rxq::MuxerRxQ;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
-use super::proxy::{NewProxyType, Proxy, ProxyError, ProxyStatus, ProxyUpdate};
+use super::proxy::{NewProxyType, PendingWriteBudget, Proxy, ProxyError, ProxyStatus, ProxyUpdate};
 use utils::epoll::EventSet;
 
 use vm_memory::GuestMemoryMmap;
@@ -48,6 +59,13 @@ pub struct UnixProxy {
     push_cnt: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
     pending_write: VecDeque<u8>,
+    tx_budget: PendingWriteBudget,
+}
+
+impl Drop for UnixProxy {
+    fn drop(&mut self) {
+        self.tx_budget.release(self.pending_write.len());
+    }
 }
 
 enum StreamEndpoint {
@@ -142,6 +160,7 @@ impl UnixProxy {
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
         path: PathBuf,
+        tx_budget: PendingWriteBudget,
     ) -> Result<Self, ProxyError> {
         let fd = proxy_fd_create(id)?;
 
@@ -164,6 +183,7 @@ impl UnixProxy {
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
             pending_write: VecDeque::new(),
+            tx_budget,
         })
     }
 
@@ -177,6 +197,7 @@ impl UnixProxy {
         mem: GuestMemoryMmap,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
+        tx_budget: PendingWriteBudget,
     ) -> Self {
         debug!("new_reverse: id={id} local_port={local_port} peer_port={peer_port}");
         // Accepted sockets are not guaranteed to inherit O_NONBLOCK. Keeping
@@ -207,6 +228,7 @@ impl UnixProxy {
             push_cnt: Wrapping(0),
             path: Default::default(),
             pending_write: VecDeque::new(),
+            tx_budget,
         }
     }
 
@@ -392,7 +414,8 @@ impl UnixProxy {
         (have_used, wait_credit)
     }
 
-    fn flush_pending_write(&mut self) -> io::Result<()> {
+    fn flush_pending_write(&mut self) -> io::Result<usize> {
+        let mut total_written = 0;
         while !self.pending_write.is_empty() {
             let (front, back) = self.pending_write.as_slices();
             let buf = if front.is_empty() { back } else { front };
@@ -406,12 +429,70 @@ impl UnixProxy {
                         ));
                     }
                     self.pending_write.drain(..written);
+                    self.tx_budget.release(written);
+                    self.tx_cnt += Wrapping(written as u32);
+                    total_written += written;
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(total_written),
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+        Ok(total_written)
+    }
+
+    fn has_pending_credit(&self) -> bool {
+        matches!(
+            self.status,
+            ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+        ) && self.tx_cnt != self.last_tx_cnt_sent
+    }
+
+    fn maybe_push_credit_update(&mut self, update: &mut ProxyUpdate) {
+        if !self.has_pending_credit() {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let mut rxq = self.rxq.lock().unwrap();
+        while rxq.is_empty() {
+            let Some(head) = queue.pop(&self.mem) else {
+                break;
+            };
+            let len = match VsockPacket::from_rx_virtq_head(&head) {
+                Ok(mut pkt) => {
+                    self.init_data_pkt(&mut pkt);
+                    pkt.set_op(uapi::VSOCK_OP_CREDIT_UPDATE)
+                        .set_len(0)
+                        .set_flags(0);
+                    pkt.hdr().len() as u32
+                }
+                Err(err) => {
+                    debug!("unix vsock credit RX queue error: {err:?}");
+                    0
+                }
+            };
+            if let Err(err) = queue.add_used(&self.mem, head.index, len) {
+                error!("failed to publish unix vsock credit: {err:?}");
+                return;
+            }
+            update.signal_queue = true;
+            if len != 0 {
+                self.last_tx_cnt_sent = self.tx_cnt;
+                return;
+            }
+        }
+        if rxq.push_credit_update(self.local_port, self.peer_port, self.tx_cnt.0) {
+            self.last_tx_cnt_sent = self.tx_cnt;
+            update.signal_queue = true;
+        }
+    }
+
+    fn fail(&mut self, update: &mut ProxyUpdate, context: &str, err: &io::Error) {
+        warn!("{context}: {err}");
+        self.push_reset();
+        self.status = ProxyStatus::Closed;
+        update.signal_queue = true;
+        update.remove_proxy = ProxyRemoval::Deferred;
+        update.polling = Some((self.id, self.endpoint.as_raw_fd(), EventSet::empty()));
     }
 
     fn connected_poll_events(&self) -> EventSet {
@@ -521,60 +602,65 @@ impl Proxy for UnixProxy {
     }
 
     fn getpeername(&mut self, _pkt: &VsockPacket) {
-        todo!();
+        warn!(
+            "unix vsock proxy received unexpected TSI getpeername: id={}",
+            self.id
+        );
     }
 
     fn sendmsg(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
         let mut update = ProxyUpdate::default();
 
-        let ret = if let Some(buf) = pkt.buf() {
-            // Credit is returned when bytes enter this bounded proxy queue;
-            // readiness drives later partial flushes without blocking a VMM thread.
-            self.pending_write.extend(buf);
-            self.tx_cnt += Wrapping(buf.len() as u32);
-            if let Err(err) = self.flush_pending_write() {
-                warn!("vsock backend write failed: {err}");
-                self.push_reset();
-                self.status = ProxyStatus::Closed;
-                update.signal_queue = true;
-                update.remove_proxy = ProxyRemoval::Deferred;
-            }
-            update.polling = Some((
-                self.id,
-                self.endpoint.as_raw_fd(),
-                self.connected_poll_events(),
-            ));
-            buf.len() as i32
-        } else {
-            -libc::EINVAL
+        let Some(buf) = pkt.payload() else {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vsock packet payload does not match its declared length",
+            );
+            self.fail(&mut update, "invalid unix vsock packet", &err);
+            update.remove_proxy = ProxyRemoval::Immediate;
+            return update;
         };
 
-        if ret > 0
-            && (self.tx_cnt - self.last_tx_cnt_sent).0 as usize >= (defs::CONN_TX_BUF_SIZE / 2)
-        {
-            debug!(
-                "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
-                self.id, self.tx_cnt, self.last_tx_cnt_sent
-            );
-            self.last_tx_cnt_sent = self.tx_cnt;
-
-            let rx = MuxerRx::CreditUpdate {
-                local_port: pkt.dst_port(),
-                peer_port: pkt.src_port(),
-                fwd_cnt: self.tx_cnt.0,
-            };
-
-            push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
-            update.signal_queue = true;
+        if let Err(err) = self.flush_pending_write() {
+            self.fail(&mut update, "vsock backend write failed", &err);
+            return update;
         }
 
-        debug!("sendmsg ret={ret}");
+        if buf.len() > defs::CONN_TX_BUF_SIZE.saturating_sub(self.pending_write.len())
+            || !self.tx_budget.try_reserve(buf.len())
+        {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guest exceeded the unix vsock stream receive window",
+            );
+            self.fail(&mut update, "invalid unix vsock stream credit", &err);
+            update.remove_proxy = ProxyRemoval::Immediate;
+            return update;
+        }
+
+        self.pending_write.extend(buf);
+        if let Err(err) = self.flush_pending_write() {
+            self.fail(&mut update, "vsock backend write failed", &err);
+            return update;
+        }
+        self.maybe_push_credit_update(&mut update);
+        update.polling = Some((
+            self.id,
+            self.endpoint.as_raw_fd(),
+            self.connected_poll_events(),
+        ));
+
+        debug!("sendmsg len={}", buf.len());
 
         update
     }
 
     fn sendto_addr(&mut self, _req: TsiSendtoAddr) -> ProxyUpdate {
-        todo!();
+        warn!(
+            "unix vsock proxy received unexpected TSI sendto: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     fn listen(
@@ -583,11 +669,19 @@ impl Proxy for UnixProxy {
         _req: TsiListenReq,
         _host_port_map: &Option<HashMap<u16, u16>>,
     ) -> ProxyUpdate {
-        todo!();
+        warn!(
+            "unix vsock proxy received unexpected TSI listen: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     fn accept(&mut self, _req: TsiAcceptReq) -> ProxyUpdate {
-        todo!();
+        warn!(
+            "unix vsock proxy received unexpected TSI accept: id={}",
+            self.id
+        );
+        ProxyUpdate::default()
     }
 
     fn update_peer_credit(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
@@ -651,7 +745,10 @@ impl Proxy for UnixProxy {
     }
 
     fn enqueue_accept(&mut self) {
-        todo!();
+        warn!(
+            "unix vsock proxy received unexpected enqueue_accept: id={}",
+            self.id
+        );
     }
 
     fn shutdown(&mut self, pkt: &VsockPacket) {
@@ -705,16 +802,13 @@ impl Proxy for UnixProxy {
             if self.status == ProxyStatus::Connected {
                 if !self.pending_write.is_empty() {
                     if let Err(err) = self.flush_pending_write() {
-                        warn!("vsock backend write failed: {err}");
-                        self.push_reset();
-                        self.status = ProxyStatus::Closed;
-                        update.signal_queue = true;
-                        update.remove_proxy = ProxyRemoval::Deferred;
+                        self.fail(&mut update, "vsock backend write failed", &err);
                         return update;
                     }
+                    self.maybe_push_credit_update(&mut update);
                 }
                 let (signal_queue, wait_credit) = self.recv_pkt();
-                update.signal_queue = signal_queue;
+                update.signal_queue |= signal_queue;
 
                 if wait_credit && self.status != ProxyStatus::WaitingCreditUpdate {
                     self.status = ProxyStatus::WaitingCreditUpdate;
@@ -769,11 +863,14 @@ impl Proxy for UnixProxy {
                 self.push_vsock_connect_response();
                 update.signal_queue = true;
                 if let Err(err) = self.flush_pending_write() {
-                    warn!("vsock backend write failed after connect: {err}");
-                    self.push_reset();
-                    self.status = ProxyStatus::Closed;
-                    update.remove_proxy = ProxyRemoval::Deferred;
+                    self.fail(
+                        &mut update,
+                        "vsock backend write failed after connect",
+                        &err,
+                    );
+                    return update;
                 }
+                self.maybe_push_credit_update(&mut update);
                 update.polling = Some((
                     self.id(),
                     self.endpoint.as_raw_fd(),
@@ -781,12 +878,10 @@ impl Proxy for UnixProxy {
                 ));
             } else if self.status == ProxyStatus::Connected {
                 if let Err(err) = self.flush_pending_write() {
-                    warn!("vsock backend write failed: {err}");
-                    self.push_reset();
-                    self.status = ProxyStatus::Closed;
-                    update.signal_queue = true;
-                    update.remove_proxy = ProxyRemoval::Deferred;
+                    self.fail(&mut update, "vsock backend write failed", &err);
+                    return update;
                 }
+                self.maybe_push_credit_update(&mut update);
                 update.polling = Some((
                     self.id(),
                     self.endpoint.as_raw_fd(),
@@ -798,6 +893,12 @@ impl Proxy for UnixProxy {
         }
 
         update
+    }
+
+    fn retry_credit(&mut self) -> bool {
+        let mut update = ProxyUpdate::default();
+        self.maybe_push_credit_update(&mut update);
+        update.signal_queue
     }
 }
 
@@ -811,71 +912,54 @@ pub struct UnixAcceptorProxy {
     id: u64,
     fd: OwnedFd,
     peer_port: u32,
+    peer_filter: Option<UnixPeerFilter>,
 }
 
 impl UnixAcceptorProxy {
-    pub fn new(id: u64, path: &PathBuf, peer_port: u32) -> Result<Self, ProxyError> {
-        let fd = socket(
-            AddressFamily::Unix,
-            SockType::Stream,
-            SockFlag::empty(),
-            None,
-        )
-        .map_err(ProxyError::CreatingSocket)?;
+    pub fn new(
+        id: u64,
+        path: &PathBuf,
+        peer_port: u32,
+        peer_filter: Option<UnixPeerFilter>,
+    ) -> Result<Self, ProxyError> {
+        #[cfg(target_os = "linux")]
+        let sock_flags = SockFlag::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let sock_flags = SockFlag::empty();
+        let fd = socket(AddressFamily::Unix, SockType::Stream, sock_flags, None)
+            .map_err(ProxyError::CreatingSocket)?;
+        #[cfg(target_os = "macos")]
+        fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(ProxyError::CreatingSocket)?;
+        // Restrict the unbound socket inode to 0o600 before bind() so Linux
+        // materializes the filesystem socket with owner-only permissions
+        // atomically without mutating process-wide umask.
+        #[cfg(target_os = "linux")]
+        fchmod(&fd, Mode::S_IRUSR | Mode::S_IWUSR).map_err(ProxyError::CreatingSocket)?;
         bind(
             fd.as_raw_fd(),
             &UnixAddr::new(path).map_err(ProxyError::CreatingSocket)?,
         )
         .map_err(ProxyError::CreatingSocket)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         listen(&fd, Backlog::new(5).map_err(ProxyError::CreatingSocket)?)
             .map_err(ProxyError::CreatingSocket)?;
-        Ok(UnixAcceptorProxy { id, fd, peer_port })
+        Ok(UnixAcceptorProxy {
+            id,
+            fd,
+            peer_port,
+            peer_filter,
+        })
     }
-}
 
-impl Proxy for UnixAcceptorProxy {
-    fn id(&self) -> u64 {
-        self.id
-    }
-    fn pollable(&self) -> RawFd {
+    pub fn pollable(&self) -> RawFd {
         self.as_raw_fd()
     }
-    fn status(&self) -> ProxyStatus {
-        ProxyStatus::WaitingOnAccept
-    }
-    fn connect(&mut self, _: &VsockPacket, _: TsiConnectReq) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn getpeername(&mut self, _: &VsockPacket) {
-        unreachable!()
-    }
-    fn sendmsg(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn sendto_addr(&mut self, _: TsiSendtoAddr) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn listen(
-        &mut self,
-        _: &VsockPacket,
-        _: TsiListenReq,
-        _: &Option<HashMap<u16, u16>>,
-    ) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn accept(&mut self, _: TsiAcceptReq) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn update_peer_credit(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn process_op_response(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn release(&mut self) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
+
+    pub fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
         let mut update = ProxyUpdate::default();
 
         if evset.contains(EventSet::HANG_UP) {
@@ -890,16 +974,25 @@ impl Proxy for UnixAcceptorProxy {
                 Ok(accept_fd) => {
                     // Safe because we've just obtained the FD from the `accept` call above.
                     let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+                    if let Some(filter) = &self.peer_filter {
+                        if !filter(new_fd.as_fd()) {
+                            warn!(
+                                "rejected Unix vsock peer connection: id={}, port={}",
+                                self.id, self.peer_port
+                            );
+                            return update;
+                        }
+                    }
                     update.new_proxy = Some((
                         self.peer_port,
                         new_fd,
                         AddressFamily::Unix,
                         NewProxyType::Unix,
                     ));
+                    update.signal_queue = true;
                 }
                 Err(e) => warn!("error accepting connection: id={}, err={}", self.id, e),
             };
-            update.signal_queue = true;
         }
         update
     }
@@ -942,6 +1035,7 @@ mod tests {
             mem,
             Arc::new(Mutex::new(VirtQueue::new(256))),
             rxq.clone(),
+            PendingWriteBudget::new(defs::MAX_TOTAL_TX_BUF_BYTES),
         );
         let sent = (defs::CONN_TX_BUF_SIZE + 1024 * 1024) as u32;
         proxy.tx_cnt = Wrapping(sent);
@@ -955,5 +1049,36 @@ mod tests {
                 fwd_cnt,
             }) if fwd_cnt == sent
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_acceptor_proxy_sets_0600_mode_and_applies_peer_filter() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = utils::tempfile::TempFile::new().unwrap();
+        let path = dir.as_path().with_extension("sock");
+        let _ = std::fs::remove_file(&path);
+
+        let allow = Arc::new(AtomicBool::new(false));
+        let allow_cb = Arc::clone(&allow);
+        let filter: UnixPeerFilter = Arc::new(move |_fd| allow_cb.load(Ordering::SeqCst));
+        let mut proxy = UnixAcceptorProxy::new(1, &path, 5000, Some(filter)).unwrap();
+
+        let mode = std::fs::symlink_metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "UnixAcceptorProxy must bind with 0600 mode");
+
+        let _rejected_client = UnixStream::connect(&path).unwrap();
+        let rejected_update = proxy.process_event(EventSet::IN);
+        assert!(rejected_update.new_proxy.is_none());
+
+        allow.store(true, Ordering::SeqCst);
+        let _accepted_client = UnixStream::connect(&path).unwrap();
+        let accepted_update = proxy.process_event(EventSet::IN);
+        assert!(accepted_update.new_proxy.is_some());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

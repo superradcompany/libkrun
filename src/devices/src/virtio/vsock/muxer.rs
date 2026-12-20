@@ -16,13 +16,13 @@ use super::dgram::DatagramProxy;
 use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiGetnameRsp, VsockPacket};
-use super::proxy::{Proxy, ProxyRemoval, ProxyUpdate};
+use super::proxy::{PendingWriteBudget, Proxy, ProxyRemoval, ProxyUpdate};
 use super::reaper::ReaperThread;
 #[cfg(target_os = "macos")]
 use super::timesync::TimesyncThread;
 use super::tsi_dgram::TsiDgramProxy;
 use super::tsi_stream::TsiStreamProxy;
-use super::unix::UnixProxy;
+use super::unix::{UnixPeerFilter, UnixProxy};
 use super::VsockError;
 use super::{
     TsiFlags, VsockConnectRequest, VsockDatagramPeer, VsockDatagramPortBackend, VsockNotifier,
@@ -150,8 +150,10 @@ pub struct VsockMuxer {
     epoll: Arc<Epoll>,
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
+    tx_budget: PendingWriteBudget,
     reaper_sender: Option<Sender<u64>>,
     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
+    unix_listen_peer_filters: HashMap<u32, UnixPeerFilter>,
     custom_port_map: Option<HashMap<u32, Arc<dyn VsockPortBackend>>>,
     custom_dgram_port_map: Option<HashMap<u32, Arc<dyn VsockDatagramPortBackend>>>,
     dgram_peer_map: Mutex<HashMap<(u32, u32), DgramPeerEntry>>,
@@ -185,8 +187,10 @@ impl VsockMuxer {
             epoll: Arc::new(Epoll::new().unwrap()),
             interrupt: None,
             proxy_map: Arc::new(RwLock::new(HashMap::new())),
+            tx_budget: PendingWriteBudget::new(defs::MAX_TOTAL_TX_BUF_BYTES),
             reaper_sender: None,
             unix_ipc_port_map,
+            unix_listen_peer_filters: HashMap::new(),
             custom_port_map,
             custom_dgram_port_map,
             dgram_peer_map: Mutex::new(HashMap::new()),
@@ -204,6 +208,10 @@ impl VsockMuxer {
             #[cfg(target_os = "macos")]
             timesync_thread: None,
         }
+    }
+
+    pub(crate) fn set_unix_listen_peer_filters(&mut self, filters: HashMap<u32, UnixPeerFilter>) {
+        self.unix_listen_peer_filters = filters;
     }
 
     pub(crate) fn activate(
@@ -241,6 +249,8 @@ impl VsockMuxer {
             interrupt.clone(),
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
+            self.unix_listen_peer_filters.clone(),
+            self.tx_budget.clone(),
             self.stop_evt
                 .try_clone()
                 .expect("failed to clone vsock stop event"),
@@ -853,10 +863,10 @@ impl VsockMuxer {
                 self.process_proxy_release(pkt)
             }
             _ => {
-                if pkt.op() == uapi::VSOCK_OP_RW {
+                if pkt.op() == uapi::VSOCK_OP_RW && self.tsi_flags.tsi_enabled() {
                     self.process_dgram_rw(pkt);
                 } else {
-                    error!("unexpected dgram pkt: {}", pkt.op());
+                    debug!("dropping unexpected dgram pkt: op={}", pkt.op());
                 }
             }
         }
@@ -889,6 +899,26 @@ impl VsockMuxer {
             warn!("vsock connection request without receive queue");
             return;
         };
+
+        if self.proxy_map.read().unwrap().len() >= defs::MAX_ACTIVE_PROXIES {
+            warn!(
+                "vsock active proxy limit ({}) reached; rejecting connection to port {}",
+                defs::MAX_ACTIVE_PROXIES,
+                pkt.dst_port()
+            );
+            push_packet(
+                self.cid,
+                MuxerRx::Reset {
+                    local_port: pkt.dst_port(),
+                    peer_port: pkt.src_port(),
+                    fwd_cnt: 0,
+                },
+                &self.rxq,
+                queue,
+                mem,
+            );
+            return;
+        }
 
         if let Some(service) = self
             .custom_port_map
@@ -932,6 +962,7 @@ impl VsockMuxer {
                         mem.clone(),
                         queue.clone(),
                         self.rxq.clone(),
+                        self.tx_budget.clone(),
                     ) {
                         Ok(proxy) => proxy,
                         Err(err) => {
@@ -1067,6 +1098,7 @@ impl VsockMuxer {
                 queue.clone(),
                 self.rxq.clone(),
                 path.to_path_buf(),
+                self.tx_budget.clone(),
             ) {
                 Ok(proxy) => proxy,
                 Err(err) => {
@@ -1519,6 +1551,7 @@ mod tests {
                     mem.clone(),
                     Arc::clone(&queue),
                     device.muxer.rxq.clone(),
+                    device.muxer.tx_budget.clone(),
                 )
                 .unwrap();
                 proxy.sendmsg(&tx);
@@ -1540,6 +1573,7 @@ mod tests {
                 mem.clone(),
                 Arc::clone(&queue),
                 device.muxer.rxq.clone(),
+                device.muxer.tx_budget.clone(),
             )
             .unwrap();
             download.prepare_connect(&tx);
@@ -1625,5 +1659,114 @@ mod tests {
             MAX_DGRAM_PEERS_PER_PORT - 1
         );
         assert!(peers.contains_key(&(1, 6000)));
+    }
+
+    #[test]
+    fn send_dgram_pkt_ignored_when_tsi_disabled() {
+        use crate::virtio::queue::Descriptor;
+        use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
+        use crate::virtio::DescriptorChain;
+        use vm_memory::{Bytes, GuestAddress};
+
+        let mut muxer = VsockMuxer::new(3, None, None, None, None, TsiFlags::empty());
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        mem.write_obj(
+            Descriptor {
+                addr: 0x2000,
+                len: VSOCK_PKT_HDR_SIZE as u32,
+                flags: 0,
+                next: 0,
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+        hdr[16..20].copy_from_slice(&5000u32.to_le_bytes()); // src_port
+        hdr[20..24].copy_from_slice(&1026u32.to_le_bytes()); // dst_port = TSI_PROXY_CREATE
+        hdr[28..30].copy_from_slice(&uapi::VSOCK_TYPE_DGRAM.to_le_bytes());
+        hdr[30..32].copy_from_slice(&uapi::VSOCK_OP_RW.to_le_bytes());
+        mem.write_slice(&hdr, GuestAddress(0x2000)).unwrap();
+
+        let head = DescriptorChain::checked_new(&mem, GuestAddress(0x1000), 16, 0).unwrap();
+        let pkt = VsockPacket::from_tx_virtq_head(&head).unwrap();
+        // Must ignore TSI datagrams when TSI is disabled without creating any proxy.
+        let _ = muxer.send_dgram_pkt(&pkt);
+        assert!(muxer.proxy_map.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unix_proxy_pending_write_enforces_per_conn_and_aggregate_budgets() {
+        use crate::virtio::queue::Descriptor;
+        use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
+        use crate::virtio::{DescriptorChain, Queue};
+        use std::os::unix::net::UnixStream;
+        use vm_memory::{Bytes, GuestAddress};
+
+        let (host_a, _host_b) = UnixStream::pair().unwrap();
+        host_a.set_nonblocking(true).unwrap();
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+        let queue = Arc::new(Mutex::new(Queue::new(16)));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        // Give a tight aggregate budget of 128 bytes to prove both aggregate and per-conn caps.
+        let budget = PendingWriteBudget::new(128);
+        let mut proxy = UnixProxy::new_reverse(
+            42,
+            3,
+            5000,
+            5001,
+            host_a.into(),
+            mem.clone(),
+            queue,
+            rxq,
+            budget.clone(),
+        );
+
+        // Fill the OS socket send buffer so subsequent writes queue into `pending_write`.
+        let filler = vec![0xAAu8; 65536];
+        loop {
+            match nix::sys::socket::send(
+                proxy.as_raw_fd(),
+                &filler,
+                nix::sys::socket::MsgFlags::MSG_DONTWAIT,
+            ) {
+                Ok(n) if n > 0 => continue,
+                _ => break,
+            }
+        }
+
+        // Build a TX packet whose descriptor is larger than hdr.len (trailing data must be ignored).
+        mem.write_obj(
+            Descriptor {
+                addr: 0x2000,
+                len: VSOCK_PKT_HDR_SIZE as u32,
+                flags: 1,
+                next: 1,
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        mem.write_obj(
+            Descriptor {
+                addr: 0x3000,
+                len: 256,
+                flags: 0,
+                next: 0,
+            },
+            GuestAddress(0x1010),
+        )
+        .unwrap();
+        let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+        hdr[24..28].copy_from_slice(&200u32.to_le_bytes()); // payload len > 128-byte budget
+        mem.write_slice(&hdr, GuestAddress(0x2000)).unwrap();
+        let head = DescriptorChain::checked_new(&mem, GuestAddress(0x1000), 16, 0).unwrap();
+        let pkt = VsockPacket::from_tx_virtq_head(&head).unwrap();
+        assert_eq!(pkt.buf().unwrap().len(), 200);
+
+        let update = proxy.sendmsg(&pkt);
+        assert_eq!(update.remove_proxy, ProxyRemoval::Immediate);
+        assert_eq!(budget.used(), 0);
+        drop(proxy);
+        assert_eq!(budget.used(), 0);
     }
 }
