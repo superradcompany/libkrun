@@ -652,6 +652,8 @@ impl CrossDomainWorker {
                         Ok(()) => (),
                         Err(e) => {
                             error!("Worker halting due to: {e}");
+                            self.fence_handler.call(fence);
+                            self.complete_queued_fences();
                             return Err(e);
                         }
                     }
@@ -688,11 +690,26 @@ impl CrossDomainWorker {
                 CrossDomainJob::AddFutex(id, recv) => {
                     self.wait_ctx.add(CrossDomainToken::Futex(id), recv)?;
                 }
-                CrossDomainJob::Finish => return Ok(()),
+                CrossDomainJob::Finish => {
+                    self.complete_queued_fences();
+                    return Ok(());
+                }
             }
         }
 
+        self.complete_queued_fences();
         Ok(())
+    }
+
+    fn complete_queued_fences(&self) {
+        let mut jobs = self.state.jobs.lock().unwrap();
+        if let Some(queue) = jobs.as_mut() {
+            while let Some(job) = queue.pop_front() {
+                if let CrossDomainJob::HandleFence(fence) = job {
+                    self.fence_handler.call(fence);
+                }
+            }
+        }
     }
 }
 
@@ -1035,6 +1052,20 @@ impl Drop for CrossDomainContext {
                 let _ = worker_thread.join();
             }
         }
+
+        // Complete any HandleFence jobs still queued if the worker thread halted early on an I/O
+        // error before drop ran, so virtio-gpu never retains orphaned pending fences after
+        // `destroy_context`.
+        if let Some(state) = &self.state {
+            let mut jobs = state.jobs.lock().unwrap();
+            if let Some(queue) = jobs.as_mut() {
+                while let Some(job) = queue.pop_front() {
+                    if let CrossDomainJob::HandleFence(fence) = job {
+                        self.fence_handler.call(fence);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1285,20 +1316,20 @@ impl RutabagaContext for CrossDomainContext {
     }
 
     fn attach(&mut self, resource: &mut RutabagaResource) {
-        if resource.blob_mem == RUTABAGA_BLOB_MEM_GUEST {
+        if let Some(ref handle) = resource.handle {
+            self.context_resources.lock().unwrap().insert(
+                resource.resource_id,
+                CrossDomainResource {
+                    handle: Some(handle.clone()),
+                    backing_iovecs: resource.backing_iovecs.take(),
+                },
+            );
+        } else if resource.blob_mem == RUTABAGA_BLOB_MEM_GUEST {
             self.context_resources.lock().unwrap().insert(
                 resource.resource_id,
                 CrossDomainResource {
                     handle: None,
                     backing_iovecs: resource.backing_iovecs.take(),
-                },
-            );
-        } else if let Some(ref handle) = resource.handle {
-            self.context_resources.lock().unwrap().insert(
-                resource.resource_id,
-                CrossDomainResource {
-                    handle: Some(handle.clone()),
-                    backing_iovecs: None,
                 },
             );
         }
@@ -1315,9 +1346,11 @@ impl RutabagaContext for CrossDomainContext {
         match fence.ring_idx as u32 {
             CROSS_DOMAIN_QUERY_RING => self.fence_handler.call(fence),
             CROSS_DOMAIN_CHANNEL_RING => {
-                if let Some(state) = &self.state {
-                    state.add_job(CrossDomainJob::HandleFence(fence));
-                }
+                let state = self
+                    .state
+                    .as_ref()
+                    .ok_or(RutabagaError::InvalidCrossDomainState)?;
+                state.add_job(CrossDomainJob::HandleFence(fence));
             }
             _ => return Err(RutabagaError::SpecViolation("unexpected ring type")),
         }
@@ -1362,7 +1395,7 @@ impl RutabagaComponent for CrossDomain {
         resource_id: u32,
         resource_create_blob: ResourceCreateBlob,
         iovec_opt: Option<Vec<RutabagaIovec>>,
-        _handle_opt: Option<RutabagaHandle>,
+        handle_opt: Option<RutabagaHandle>,
     ) -> RutabagaResult<RutabagaResource> {
         if resource_create_blob.blob_mem != RUTABAGA_BLOB_MEM_GUEST
             && resource_create_blob.blob_flags != RUTABAGA_BLOB_FLAG_USE_MAPPABLE
@@ -1374,7 +1407,7 @@ impl RutabagaComponent for CrossDomain {
 
         Ok(RutabagaResource {
             resource_id,
-            handle: None,
+            handle: handle_opt.map(Arc::new),
             blob: true,
             blob_mem: resource_create_blob.blob_mem,
             blob_flags: resource_create_blob.blob_flags,
@@ -1420,5 +1453,29 @@ impl RutabagaComponent for CrossDomain {
     fn create_fence(&mut self, fence: RutabagaFence) -> RutabagaResult<()> {
         self.fence_handler.call(fence);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_ring_fence_fails_when_context_uninitialized() {
+        let handler = RutabagaFenceHandler::new(|_| {});
+        let comp = CrossDomain::init(None, handler.clone(), None).expect("init CrossDomain");
+        let mut ctx = comp
+            .create_context(1, 0, None, handler)
+            .expect("create CrossDomainContext");
+        let fence = RutabagaFence {
+            flags: 0,
+            fence_id: 1,
+            ctx_id: 1,
+            ring_idx: CROSS_DOMAIN_CHANNEL_RING as u8,
+        };
+        assert!(matches!(
+            ctx.context_create_fence(fence),
+            Err(RutabagaError::InvalidCrossDomainState)
+        ));
     }
 }

@@ -434,6 +434,16 @@ impl Vm {
         self.vmr.private_memory_boot = enabled;
     }
 
+    /// Back guest RAM with a `MAP_SHARED` `memfd` sealed with `F_SEAL_SHRINK`.
+    ///
+    /// Intended for single-instance VMs whose guest RAM pages may be exported via host
+    /// `/dev/udmabuf`. Incompatible with `set_private_memory_backing`, `set_private_memory_boot`,
+    /// and NUMA placement.
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    pub fn set_shared_memory_backing(&mut self, enabled: bool) {
+        self.vmr.shared_memory_backing = enabled;
+    }
+
     /// Supplies one destination-recreated virtio device state for construction-only restore.
     ///
     /// Device restores run after memory and execution reconstruction but before the first guest
@@ -709,9 +719,9 @@ impl Vm {
         trace.mark("observers.ready");
 
         // Start worker threads if needed
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.vmr.gpu_virgl_flags.is_some() {
-            vmm::worker::start_worker_thread(_vmm.clone(), _receiver)
+            vmm::worker::start_worker_thread(_vmm.clone(), _receiver.clone())
                 .map_err(|e| Error::Runtime(RuntimeError::EventLoop(format!("{e:?}"))))?;
         }
 
@@ -1977,6 +1987,13 @@ impl VmControl {
         device_id: &str,
     ) -> Result<bool> {
         self.with_running_vmm(|vmm| vmm.virtio_device_supports_quiesce(device_type, device_id))
+    }
+
+    /// Non-destructively checks whether one configured virtio device can capture reversible state
+    /// right now without quiescing it.
+    #[cfg(feature = "blk")]
+    pub fn virtio_device_can_capture_state(&self, device_type: u32, device_id: &str) -> Result<()> {
+        self.with_running_vmm(|vmm| vmm.virtio_device_can_capture_state(device_type, device_id))
     }
 
     /// Captures one quiesce-capable destination-recreated virtio device.

@@ -712,6 +712,18 @@ impl VmBuilder {
             if let Some(shm_size) = self.console.gpu_shm_size {
                 vmr.set_gpu_shm_size(shm_size);
             }
+
+            if let Some(wayland_socket) = self.console.gpu_wayland_socket {
+                vmr.set_gpu_wayland_socket(wayland_socket);
+            }
+
+            if let Some(inherit) = self.console.gpu_inherit_host_display_env {
+                vmr.set_gpu_inherit_host_display_env(inherit);
+            }
+
+            if let Some(allow_fallback) = self.console.gpu_allow_fallback {
+                vmr.set_gpu_allow_fallback(allow_fallback);
+            }
         }
 
         // Apply console port configuration
@@ -1195,12 +1207,14 @@ fn apply_fs_configs(vmr: &mut VmResources, configs: Vec<FsConfig>) {
                 tag,
                 backend,
                 shm_size,
+                shm_read_only,
             } => {
                 let backend: Box<dyn devices::virtio::fs::DynFileSystem> = backend;
                 let custom_config = CustomFsDeviceConfig {
                     fs_id: tag,
                     backend: Arc::from(backend),
                     shm_size,
+                    shm_read_only,
                 };
                 vmr.custom_fs.push(custom_config);
             }
@@ -1900,12 +1914,14 @@ mod tests {
                 tag: "share".to_string(),
                 backend: Box::new(DummyFs),
                 shm_size: Some(64 << 20),
+                shm_read_only: true,
             }],
         );
 
         assert_eq!(vmr.custom_fs.len(), 1);
         assert_eq!(vmr.custom_fs[0].fs_id, "share");
         assert_eq!(vmr.custom_fs[0].shm_size, Some(64 << 20));
+        assert!(vmr.custom_fs[0].shm_read_only);
     }
 
     #[test]

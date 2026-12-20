@@ -400,7 +400,12 @@ impl VirtioDevice for Fs {
                 .get()
                 .expect("virtio-fs passthrough backend validated above")
                 .restore_state(&state.backend_state),
-            FsBackend::Custom(fs) => fs.restore_state(&state.backend_state),
+            FsBackend::Custom(fs) => fs.restore_state(&state.backend_state).and_then(|()| {
+                if let Some(ref shm) = self.shm_region {
+                    fs.restore_dax_mappings(shm.host_addr, shm.size as u64)?;
+                }
+                Ok(())
+            }),
         }
         .map_err(super::super::VirtioStateError::Device)?;
         self.session_options = state.session_options;
@@ -506,5 +511,53 @@ mod tests {
         let mut default_fs = new_fs();
         assert!(default_fs.validate_device_state(&state).is_err());
         assert!(default_fs.restore_device_state(&state).is_err());
+    }
+
+    #[test]
+    fn fs_restore_replays_dax_mappings_when_shm_region_is_configured() {
+        use std::sync::Mutex;
+
+        struct DaxBackend {
+            calls: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl DynFileSystem for DaxBackend {
+            fn capture_state(&self) -> std::io::Result<Vec<u8>> {
+                Ok(vec![1, 2, 3])
+            }
+            fn validate_state(&self, state: &[u8]) -> std::io::Result<()> {
+                assert_eq!(state, &[1, 2, 3]);
+                Ok(())
+            }
+            fn restore_dax_mappings(
+                &self,
+                host_shm_base: u64,
+                shm_size: u64,
+            ) -> std::io::Result<()> {
+                self.calls.lock().unwrap().push((host_shm_base, shm_size));
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(DaxBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut fs = Fs::with_custom_backend(
+            "dax-fs".into(),
+            backend.clone(),
+            Arc::new(AtomicI32::new(0)),
+        )
+        .unwrap();
+        fs.set_shm_region(VirtioShmRegion {
+            host_addr: 0x1000_0000,
+            guest_addr: 0x2_0000_0000,
+            size: 0x400_0000,
+        });
+        let state = fs.capture_device_state().unwrap();
+        fs.restore_device_state(&state).unwrap();
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![(0x1000_0000, 0x400_0000)]
+        );
     }
 }

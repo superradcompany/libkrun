@@ -198,6 +198,7 @@ pub struct FsBuilder {
     pub(crate) configs: Vec<FsConfig>,
     current_tag: Option<String>,
     current_shm_size: Option<usize>,
+    current_shm_read_only: bool,
 }
 
 /// Configuration for a single filesystem mount.
@@ -214,6 +215,7 @@ pub enum FsConfig {
         tag: String,
         backend: Box<dyn DynFileSystem + Send + Sync>,
         shm_size: Option<usize>,
+        shm_read_only: bool,
     },
 }
 
@@ -311,6 +313,12 @@ pub struct ConsoleBuilder {
     pub(crate) gpu_virgl_flags: Option<u32>,
     #[cfg(feature = "gpu")]
     pub(crate) gpu_shm_size: Option<usize>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_wayland_socket: Option<PathBuf>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_inherit_host_display_env: Option<bool>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_allow_fallback: Option<bool>,
 }
 
 /// Options for one named virtio-console port.
@@ -946,6 +954,7 @@ impl FsBuilder {
             configs: Vec::new(),
             current_tag: None,
             current_shm_size: None,
+            current_shm_read_only: false,
         }
     }
 
@@ -976,6 +985,7 @@ impl FsBuilder {
             .take()
             .unwrap_or_else(|| format!("fs{}", self.configs.len()));
         let shm_size = self.current_shm_size.take();
+        self.current_shm_read_only = false;
 
         self.configs.push(FsConfig::Path {
             tag,
@@ -991,6 +1001,12 @@ impl FsBuilder {
         self
     }
 
+    /// Register the DAX shared memory aperture read-only (`KVM_MEM_READONLY`) for the next mount.
+    pub fn shm_read_only(mut self, read_only: bool) -> Self {
+        self.current_shm_read_only = read_only;
+        self
+    }
+
     /// Use a custom filesystem backend.
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     pub fn custom(mut self, backend: Box<dyn DynFileSystem + Send + Sync>) -> Self {
@@ -999,11 +1015,13 @@ impl FsBuilder {
             .take()
             .unwrap_or_else(|| format!("fs{}", self.configs.len()));
         let shm_size = self.current_shm_size.take();
+        let shm_read_only = std::mem::take(&mut self.current_shm_read_only);
 
         self.configs.push(FsConfig::Custom {
             tag,
             backend,
             shm_size,
+            shm_read_only,
         });
         self
     }
@@ -1202,6 +1220,38 @@ impl ConsoleBuilder {
     #[cfg(feature = "gpu")]
     pub fn gpu_shm_size(mut self, size: usize) -> Self {
         self.gpu_shm_size = Some(size);
+        self
+    }
+
+    /// Set an explicit Wayland socket path for `virtio-gpu` cross-domain proxying.
+    ///
+    /// Overrides `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. Combine with
+    /// [`Self::gpu_inherit_host_display_env`]`(false)` to prevent the guest from accessing
+    /// ambient host X11, PipeWire, or unrestricted Wayland sockets.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_wayland_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.gpu_wayland_socket = Some(path.into());
+        self
+    }
+
+    /// Control whether `virtio-gpu` discovers host display sockets from ambient environment
+    /// variables (`$XDG_RUNTIME_DIR`, `$WAYLAND_DISPLAY`, `$DISPLAY`, `$PIPEWIRE_*`).
+    ///
+    /// Defaults to `true`. Set to `false` for isolated/sandboxed VMs so only explicitly
+    /// configured display channels (such as [`Self::gpu_wayland_socket`]) are exposed.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_inherit_host_display_env(mut self, inherit: bool) -> Self {
+        self.gpu_inherit_host_display_env = Some(inherit);
+        self
+    }
+
+    /// Control whether `virtio-gpu` may silently fall back to `VIRGLRENDERER_NO_VIRGL`
+    /// without cross-domain channels if initialization with the requested `virgl_flags` fails.
+    ///
+    /// Defaults to `true`.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_allow_fallback(mut self, allow: bool) -> Self {
+        self.gpu_allow_fallback = Some(allow);
         self
     }
 
@@ -1608,12 +1658,19 @@ mod tests {
         let builder = FsBuilder::new()
             .tag("share")
             .shm_size(64 << 20)
+            .shm_read_only(true)
             .custom(Box::new(DummyFs));
 
         match &builder.configs[0] {
-            FsConfig::Custom { tag, shm_size, .. } => {
+            FsConfig::Custom {
+                tag,
+                shm_size,
+                shm_read_only,
+                ..
+            } => {
                 assert_eq!(tag, "share");
                 assert_eq!(*shm_size, Some(64 << 20));
+                assert!(*shm_read_only);
             }
             _ => panic!("expected a custom filesystem config"),
         }

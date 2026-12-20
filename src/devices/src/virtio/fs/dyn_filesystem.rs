@@ -64,6 +64,14 @@ pub trait DynFileSystem: Send + Sync {
         self.validate_state(state)
     }
 
+    /// Re-apply any backend-tracked DAX `mmap` slots into `shm_region` after
+    /// `restore_state` and before worker reactivation.
+    ///
+    /// Called only when the device has a configured SHM/DAX window (`shm_size > 0`).
+    fn restore_dax_mappings(&self, _host_shm_base: u64, _shm_size: u64) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Reject a request against a permanently unavailable restored resource.
     /// The returned errno is a Linux protocol value, not a host-platform errno.
     fn request_error(&self, _inode: u64) -> Option<i32> {
