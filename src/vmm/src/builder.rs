@@ -1370,6 +1370,36 @@ pub fn build_microvm_paused(
     #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(&guest_memory, vm_resources.nested_enabled, setup_vcpu_count)?;
+    // On Linux (non-TEE), register virtio-fs DAX SHM apertures as standalone non-dirty-tracked
+    // KVM slots outside `GuestMemoryMmap` so guest RAM snapshots and private-memory backings
+    // never collide with device BARs.
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    {
+        for region in _shm_manager.fs_regions_mut() {
+            let host_addr = vm
+                .register_device_shm_region(
+                    region.guest_addr.raw_value(),
+                    region.size,
+                    region.read_only,
+                )
+                .map_err(Error::Vm)
+                .map_err(StartMicrovmError::Internal)?;
+            region.host_addr = Some(host_addr);
+        }
+        if let Some(region) = _shm_manager.gpu_region_mut() {
+            if cfg!(feature = "virgl_resource_map2") {
+                let host_addr = vm
+                    .register_device_shm_region(
+                        region.guest_addr.raw_value(),
+                        region.size,
+                        region.read_only,
+                    )
+                    .map_err(Error::Vm)
+                    .map_err(StartMicrovmError::Internal)?;
+                region.host_addr = Some(host_addr);
+            }
+        }
+    }
     #[cfg(all(not(feature = "tee"), target_os = "windows"))]
     let vm = {
         #[cfg(target_arch = "x86_64")]
@@ -2030,6 +2060,11 @@ pub fn build_microvm_paused(
         let display_backend = vm_resources
             .display_backend
             .unwrap_or_else(|| NoopDisplayBackend::into_display_backend(None));
+        let gpu_config = devices::virtio::gpu::GpuConfig {
+            wayland_socket: vm_resources.gpu_wayland_socket.clone(),
+            inherit_host_display_env: vm_resources.gpu_inherit_host_display_env,
+            allow_fallback: vm_resources.gpu_allow_fallback,
+        };
 
         attach_gpu_device(
             &mut vmm,
@@ -2038,9 +2073,10 @@ pub fn build_microvm_paused(
             export_table.clone(),
             intc.clone(),
             virgl_flags,
+            gpu_config,
             Box::from(&vm_resources.displays[..]),
             display_backend,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             _sender.clone(),
         )?;
     }
@@ -2945,7 +2981,7 @@ fn create_guest_memory_with_placement(
     for (index, fs) in vm_resources.fs.iter().enumerate() {
         if let Some(shm_size) = fs.shm_size {
             shm_manager
-                .create_fs_region(index, shm_size)
+                .create_fs_region(index, shm_size, false)
                 .map_err(StartMicrovmError::ShmCreate)?;
         }
     }
@@ -2955,7 +2991,7 @@ fn create_guest_memory_with_placement(
         for (i, custom) in vm_resources.custom_fs.iter().enumerate() {
             if let Some(shm_size) = custom.shm_size {
                 shm_manager
-                    .create_fs_region(offset + i, shm_size)
+                    .create_fs_region(offset + i, shm_size, custom.shm_read_only)
                     .map_err(StartMicrovmError::ShmCreate)?;
             }
         }
@@ -2967,10 +3003,18 @@ fn create_guest_memory_with_placement(
             .map_err(StartMicrovmError::ShmCreate)?;
     }
 
-    let shared_regions = shm_manager.regions();
-    #[cfg(not(feature = "tee"))]
-    numa_managed_regions.resize(numa_managed_regions.len() + shared_regions.len(), false);
-    arch_mem_regions.extend(shared_regions);
+    // On Linux (non-TEE), device SHM windows (virtio-fs DAX and virtio-gpu BARs) live
+    // outside `GuestMemoryMmap` and are registered via dedicated non-dirty-tracked KVM
+    // slots (`Vm::register_device_shm_region` / dynamic blob memslots). Keeping them out
+    // of `GuestMemoryMmap` lets private-memory backings and KVM dirty-page tracking work
+    // seamlessly alongside DAX and virtio-gpu.
+    #[cfg(not(all(target_os = "linux", not(feature = "tee"))))]
+    {
+        let shared_regions = shm_manager.regions();
+        #[cfg(not(feature = "tee"))]
+        numa_managed_regions.resize(numa_managed_regions.len() + shared_regions.len(), false);
+        arch_mem_regions.extend(shared_regions);
+    }
 
     // Reserve the virtio-mem hotplug region above every other window. The
     // backing is anonymous and lazily faulted, so unplugged capacity costs no
@@ -4178,11 +4222,15 @@ fn attach_fs_devices(
         let id = format!("{}{}", String::from(fs.lock().unwrap().id()), i);
 
         if let Some(shm_region) = shm_manager.fs_region(i) {
-            fs.lock().unwrap().set_shm_region(VirtioShmRegion {
-                host_addr: vmm
+            let host_addr = match shm_region.host_addr {
+                Some(addr) => addr,
+                None => vmm
                     .guest_memory
                     .get_host_address(shm_region.guest_addr)
                     .map_err(StartMicrovmError::ShmHostAddr)? as u64,
+            };
+            fs.lock().unwrap().set_shm_region(VirtioShmRegion {
+                host_addr,
                 guest_addr: shm_region.guest_addr.raw_value(),
                 size: shm_region.size,
             });
@@ -4239,11 +4287,15 @@ fn attach_custom_fs_devices(
 
         let shm_index = index_offset + i;
         if let Some(shm_region) = shm_manager.fs_region(shm_index) {
-            fs.lock().unwrap().set_shm_region(VirtioShmRegion {
-                host_addr: vmm
+            let host_addr = match shm_region.host_addr {
+                Some(addr) => addr,
+                None => vmm
                     .guest_memory
                     .get_host_address(shm_region.guest_addr)
                     .map_err(StartMicrovmError::ShmHostAddr)? as u64,
+            };
+            fs.lock().unwrap().set_shm_region(VirtioShmRegion {
+                host_addr,
                 guest_addr: shm_region.guest_addr.raw_value(),
                 size: shm_region.size,
             });
@@ -4780,18 +4832,20 @@ fn attach_gpu_device(
     #[cfg(not(feature = "tee"))] mut export_table: Option<ExportTable>,
     intc: IrqChip,
     virgl_flags: u32,
+    gpu_config: devices::virtio::gpu::GpuConfig,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
-    #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] map_sender: Sender<WorkerMessage>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let gpu = Arc::new(Mutex::new(
-        devices::virtio::Gpu::new(
+        devices::virtio::Gpu::with_config(
             virgl_flags,
+            gpu_config,
             displays,
             display_backend,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             map_sender,
         )
         .unwrap(),
@@ -4800,11 +4854,22 @@ fn attach_gpu_device(
     let id = String::from(gpu.lock().unwrap().id());
 
     if let Some(shm_region) = shm_manager.gpu_region() {
+        let host_addr = if cfg!(all(
+            target_os = "linux",
+            not(feature = "virgl_resource_map2")
+        )) {
+            0
+        } else {
+            match shm_region.host_addr {
+                Some(addr) => addr,
+                None => vmm
+                    .guest_memory
+                    .get_host_address(shm_region.guest_addr)
+                    .map_err(StartMicrovmError::ShmHostAddr)? as u64,
+            }
+        };
         gpu.lock().unwrap().set_shm_region(VirtioShmRegion {
-            host_addr: vmm
-                .guest_memory
-                .get_host_address(shm_region.guest_addr)
-                .map_err(StartMicrovmError::ShmHostAddr)? as u64,
+            host_addr,
             guest_addr: shm_region.guest_addr.raw_value(),
             size: shm_region.size,
         });

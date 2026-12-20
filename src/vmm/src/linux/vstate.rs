@@ -12,6 +12,7 @@ use arch::ArchMemoryInfo;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TryRecvError};
 use libc::{c_int, c_void, siginfo_t};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::io;
 use std::ops::Range;
@@ -22,6 +23,7 @@ use std::os::unix::io::RawFd;
 use std::env;
 use std::result;
 use std::sync::atomic::{fence, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
@@ -537,11 +539,253 @@ struct MappedMemoryRegion {
     host_addr: u64,
 }
 
+/// Dynamic KVM user-memory slots for device BARs (such as virtio-gpu blobs) that live
+/// outside `GuestMemoryMmap` and are never included in dirty-page tracking.
+#[derive(Debug, Default)]
+struct DynamicMemslotPool {
+    next_slot: u32,
+    max_slots: u32,
+    free_slots: Vec<u32>,
+    /// Active mappings keyed by `guest_addr` -> `(slot, size)`.
+    active: BTreeMap<u64, (u32, u64)>,
+}
+
+impl DynamicMemslotPool {
+    fn initialize(&mut self, first_slot: u32, max_slots: u32) {
+        self.next_slot = self.next_slot.max(first_slot);
+        self.max_slots = max_slots;
+    }
+
+    fn allocate_slot(&mut self) -> Option<u32> {
+        if let Some(slot) = self.free_slots.pop() {
+            return Some(slot);
+        }
+        if self.next_slot >= self.max_slots {
+            return None;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        Some(slot)
+    }
+
+    fn release_slot(&mut self, slot: u32) {
+        self.free_slots.push(slot);
+    }
+
+    fn overlaps(&self, guest_addr: u64, len: u64) -> bool {
+        let Some(end) = guest_addr.checked_add(len) else {
+            return true;
+        };
+        if let Some((&prev_start, &(_, prev_len))) = self.active.range(..=guest_addr).next_back() {
+            if prev_start.saturating_add(prev_len) > guest_addr {
+                return true;
+            }
+        }
+        if let Some((&next_start, _)) = self.active.range(guest_addr..).next() {
+            if next_start < end {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// RAII anonymous host VMA backing a non-RAM device SHM window (such as a virtio-fs DAX
+/// aperture) registered with KVM outside `GuestMemoryMmap` and dirty-page tracking.
+#[cfg(not(feature = "tee"))]
+struct DeviceShmMapping {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+#[cfg(not(feature = "tee"))]
+// SAFETY: `DeviceShmMapping` owns an anonymous VMA exclusively tied to the VM's lifetime
+// and is only unmapped when the owning `Vm` is dropped.
+unsafe impl Send for DeviceShmMapping {}
+
+#[cfg(not(feature = "tee"))]
+impl DeviceShmMapping {
+    fn new(len: usize) -> Result<Self> {
+        // SAFETY: `mmap` with `PROT_NONE | MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE`
+        // reserves virtual address space without backing physical pages or allowing
+        // guest accesses to unmapped DAX slots until populated via `MAP_FIXED`.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::ShmMmap(io::Error::last_os_error()));
+        }
+        Ok(Self { ptr, len })
+    }
+
+    fn host_addr(&self) -> u64 {
+        self.ptr as u64
+    }
+}
+
+#[cfg(not(feature = "tee"))]
+impl Drop for DeviceShmMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap` in `new()`.
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Lock-free (with respect to `Vmm`) handle for worker-thread KVM ioctls (`add_mapping`,
+/// `remove_mapping`, `set_gsi_routing`, `set_irq_line`).
+///
+/// The `vmm worker` thread services synchronous requests from device workers (such as
+/// `virtio-gpu` dynamic memslot updates) and split-IRQCHIP vCPU IOAPIC exits. Sharing this
+/// handle directly instead of locking `Mutex<Vmm>` prevents ABBA deadlocks when a `VmControl`
+/// caller holds `Mutex<Vmm>` while pausing vCPUs or joining a device worker during quiescence.
+#[derive(Clone)]
+pub struct VmWorkerHandle {
+    fd: Arc<VmFd>,
+    dynamic_memslots: Arc<Mutex<DynamicMemslotPool>>,
+}
+
+impl VmWorkerHandle {
+    pub fn add_mapping(
+        &self,
+        reply_sender: Sender<bool>,
+        host_addr: u64,
+        guest_addr: u64,
+        len: u64,
+    ) {
+        self.add_mapping_with_writable(reply_sender, host_addr, guest_addr, len, true);
+    }
+
+    pub fn add_mapping_with_writable(
+        &self,
+        reply_sender: Sender<bool>,
+        host_addr: u64,
+        guest_addr: u64,
+        len: u64,
+        writable: bool,
+    ) {
+        debug!(
+            "kvm add_mapping: host_addr={host_addr:#x}, guest_addr={guest_addr:#x}, len={len:#x}, writable={writable}"
+        );
+        if len == 0 || host_addr == 0 {
+            error!("kvm add_mapping: invalid host_addr={host_addr:#x} or len={len:#x}");
+            let _ = reply_sender.send(false);
+            return;
+        }
+        let mut pool = self
+            .dynamic_memslots
+            .lock()
+            .expect("dynamic memslot pool mutex poisoned");
+        if pool.overlaps(guest_addr, len) {
+            error!(
+                "kvm add_mapping: guest range {guest_addr:#x}..{:#x} overlaps existing dynamic slot",
+                guest_addr.saturating_add(len)
+            );
+            let _ = reply_sender.send(false);
+            return;
+        }
+        let Some(slot) = pool.allocate_slot() else {
+            error!(
+                "kvm add_mapping: exhausted KVM memslots (max={})",
+                pool.max_slots
+            );
+            let _ = reply_sender.send(false);
+            return;
+        };
+        let flags = if writable {
+            0
+        } else {
+            kvm_bindings::KVM_MEM_READONLY
+        };
+        let memory_region = kvm_userspace_memory_region {
+            slot,
+            guest_phys_addr: guest_addr,
+            memory_size: len,
+            userspace_addr: host_addr,
+            flags,
+        };
+        // SAFETY: `host_addr..host_addr + len` is backed by an active host mapping owned
+        // by the requesting device for the lifetime of this dynamic slot (removed via
+        // `remove_mapping` before unmapping the host address), and `guest_addr..guest_addr + len`
+        // lies within the device's reserved SHM GPA window without overlapping existing slots.
+        let res = unsafe { self.fd.set_user_memory_region(memory_region) };
+        match res {
+            Ok(()) => {
+                pool.active.insert(guest_addr, (slot, len));
+                let _ = reply_sender.send(true);
+            }
+            Err(e) => {
+                error!(
+                    "kvm add_mapping failed for slot {slot} gpa={guest_addr:#x} len={len:#x}: {e:?}"
+                );
+                pool.release_slot(slot);
+                let _ = reply_sender.send(false);
+            }
+        }
+    }
+
+    /// Removes a dynamic KVM memory slot previously installed by `add_mapping`.
+    pub fn remove_mapping(&self, reply_sender: Sender<bool>, guest_addr: u64, len: u64) {
+        debug!("kvm remove_mapping: guest_addr={guest_addr:#x}, len={len:#x}");
+        let mut pool = self
+            .dynamic_memslots
+            .lock()
+            .expect("dynamic memslot pool mutex poisoned");
+        let Some((slot, mapped_len)) = pool.active.get(&guest_addr).copied() else {
+            error!("kvm remove_mapping: no dynamic slot found at gpa={guest_addr:#x}");
+            let _ = reply_sender.send(false);
+            return;
+        };
+        if mapped_len != len {
+            error!(
+                "kvm remove_mapping: length mismatch at gpa={guest_addr:#x} (expected {mapped_len:#x}, got {len:#x})"
+            );
+            let _ = reply_sender.send(false);
+            return;
+        }
+        let memory_region = kvm_userspace_memory_region {
+            slot,
+            guest_phys_addr: guest_addr,
+            memory_size: 0,
+            userspace_addr: 0,
+            flags: 0,
+        };
+        // SAFETY: Setting `memory_size = 0` deletes an existing KVM memory slot.
+        let res = unsafe { self.fd.set_user_memory_region(memory_region) };
+        match res {
+            Ok(()) => {
+                pool.active.remove(&guest_addr);
+                pool.release_slot(slot);
+                let _ = reply_sender.send(true);
+            }
+            Err(e) => {
+                error!("kvm remove_mapping failed for slot {slot} gpa={guest_addr:#x}: {e:?}");
+                let _ = reply_sender.send(false);
+            }
+        }
+    }
+
+    pub fn fd(&self) -> &VmFd {
+        &self.fd
+    }
+}
+
 /// A wrapper around creating and using a VM.
 pub struct Vm {
-    fd: VmFd,
+    fd: Arc<VmFd>,
     next_mem_slot: u32,
     memory_regions: Vec<MappedMemoryRegion>,
+    #[cfg(not(feature = "tee"))]
+    device_shm_mappings: Vec<DeviceShmMapping>,
+    dynamic_memslots: Arc<Mutex<DynamicMemslotPool>>,
     dirty_tracking: bool,
     #[cfg(target_arch = "aarch64")]
     paused_arm_state: Option<arm64_state::PausedState>,
@@ -580,9 +824,11 @@ impl Vm {
             arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
+            device_shm_mappings: Vec::new(),
+            dynamic_memslots: Arc::new(Mutex::new(DynamicMemslotPool::default())),
             dirty_tracking: false,
             #[cfg(target_arch = "aarch64")]
             paused_arm_state: None,
@@ -623,9 +869,10 @@ impl Vm {
         };
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
+            dynamic_memslots: Arc::new(Mutex::new(DynamicMemslotPool::default())),
             dirty_tracking: false,
             supported_cpuid,
             supported_msrs,
@@ -670,9 +917,10 @@ impl Vm {
         vm_fd.enable_cap(&cap).map_err(Error::VmApicBusClockRate)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
+            dynamic_memslots: Arc::new(Mutex::new(DynamicMemslotPool::default())),
             dirty_tracking: false,
             supported_cpuid,
             supported_msrs,
@@ -708,12 +956,127 @@ impl Vm {
             self.memory_region_set(guest_mem, region)?;
         }
 
+        self.dynamic_memslots
+            .lock()
+            .expect("dynamic memslot pool mutex poisoned")
+            .initialize(self.next_mem_slot, kvm_max_memslots as u32);
+
         #[cfg(target_arch = "x86_64")]
         self.fd
             .set_tss_address(arch::x86_64::layout::KVM_TSS_ADDRESS as usize)
             .map_err(Error::VmSetup)?;
 
         Ok(())
+    }
+
+    /// Allocates an anonymous host VMA for a device SHM aperture (such as virtio-fs DAX)
+    /// and registers it in a non-dirty-tracked KVM memory slot outside `GuestMemoryMmap`.
+    ///
+    /// Because device SHM windows are excluded from `self.memory_regions`, KVM dirty-page
+    /// tracking and guest-RAM snapshot capture never touch them, allowing virtio-fs DAX and
+    /// private-memory / snapshot workflows to coexist.
+    #[cfg(not(feature = "tee"))]
+    pub fn register_device_shm_region(
+        &mut self,
+        guest_addr: u64,
+        size: usize,
+        read_only: bool,
+    ) -> Result<u64> {
+        if size == 0 {
+            return Err(Error::ShmMmap(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device SHM size must be non-zero",
+            )));
+        }
+        let mapping = DeviceShmMapping::new(size)?;
+        let host_addr = mapping.host_addr();
+        let len = size as u64;
+
+        let mut pool = self
+            .dynamic_memslots
+            .lock()
+            .expect("dynamic memslot pool mutex poisoned");
+        if pool.overlaps(guest_addr, len) {
+            return Err(Error::ShmMmap(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "device SHM range {guest_addr:#x}..{:#x} overlaps existing device slot",
+                    guest_addr.saturating_add(len)
+                ),
+            )));
+        }
+        let slot = pool.allocate_slot().ok_or(Error::NotEnoughMemorySlots)?;
+        let memory_region = kvm_userspace_memory_region {
+            slot,
+            guest_phys_addr: guest_addr,
+            memory_size: len,
+            userspace_addr: host_addr,
+            flags: if read_only {
+                kvm_bindings::KVM_MEM_READONLY
+            } else {
+                0
+            },
+        };
+        // SAFETY: `mapping` owns `host_addr..host_addr + size` for the lifetime of `self`
+        // (stored in `self.device_shm_mappings`, dropped only when `Vm` drops), and
+        // `guest_addr..guest_addr + size` does not overlap guest RAM or other device slots.
+        if let Err(e) = unsafe { self.fd.set_user_memory_region(memory_region) } {
+            pool.release_slot(slot);
+            return Err(Error::SetUserMemoryRegion(e));
+        }
+        pool.active.insert(guest_addr, (slot, len));
+        drop(pool);
+
+        self.device_shm_mappings.push(mapping);
+        Ok(host_addr)
+    }
+
+    /// Returns a cloned handle that can service worker-thread mapping and IRQ ioctls without
+    /// acquiring `Mutex<Vmm>`.
+    pub fn worker_handle(&self) -> VmWorkerHandle {
+        VmWorkerHandle {
+            fd: Arc::clone(&self.fd),
+            dynamic_memslots: Arc::clone(&self.dynamic_memslots),
+        }
+    }
+
+    /// Maps a host virtual address range into a dynamic KVM memory slot for device BARs
+    /// (such as virtio-gpu blob resources).
+    ///
+    /// Dynamic device slots are intentionally kept outside `self.memory_regions` so KVM
+    /// dirty-page tracking and guest-RAM memory capture never touch them.
+    pub fn add_mapping(
+        &self,
+        reply_sender: Sender<bool>,
+        host_addr: u64,
+        guest_addr: u64,
+        len: u64,
+    ) {
+        self.worker_handle()
+            .add_mapping(reply_sender, host_addr, guest_addr, len);
+    }
+
+    pub fn add_mapping_with_writable(
+        &self,
+        reply_sender: Sender<bool>,
+        host_addr: u64,
+        guest_addr: u64,
+        len: u64,
+        writable: bool,
+    ) {
+        self.worker_handle().add_mapping_with_writable(
+            reply_sender,
+            host_addr,
+            guest_addr,
+            len,
+            writable,
+        );
+    }
+
+    /// Removes a dynamic KVM memory slot previously installed by `add_mapping`.
+    pub fn remove_mapping(&self, reply_sender: Sender<bool>, guest_addr: u64, len: u64) {
+        self.worker_handle()
+            .remove_mapping(reply_sender, guest_addr, len);
     }
 
     pub fn guest_memfd_get(&self, gpa: u64) -> Option<(RawFd, u64)> {
@@ -3268,5 +3631,32 @@ mod tests {
     #[test]
     fn test_vcpu_rtsig_offset() {
         assert!(validate_signal_num(sigrtmin() + VCPU_RTSIG_OFFSET).is_ok());
+    }
+
+    #[test]
+    fn test_dynamic_memslot_pool_lifecycle_and_overlap() {
+        let mut pool = DynamicMemslotPool::default();
+        pool.initialize(4, 6);
+
+        assert_eq!(pool.allocate_slot(), Some(4));
+        assert_eq!(pool.allocate_slot(), Some(5));
+        assert_eq!(pool.allocate_slot(), None);
+
+        // Recycled slot is returned cleanly.
+        pool.release_slot(4);
+        assert_eq!(pool.allocate_slot(), Some(4));
+        assert_eq!(pool.allocate_slot(), None);
+
+        // Overlap checks across active intervals.
+        pool.active.insert(0x2_0000_0000, (4, 0x4000));
+        pool.active.insert(0x2_0001_0000, (5, 0x2000));
+
+        assert!(pool.overlaps(0x2_0000_0000, 0x1000));
+        assert!(pool.overlaps(0x2_0000_3000, 0x2000));
+        assert!(pool.overlaps(0x1_ffff_f000, 0x2000));
+        assert!(pool.overlaps(0x2_0000_4000, 0xd000));
+        assert!(!pool.overlaps(0x2_0000_4000, 0xc000));
+        assert!(!pool.overlaps(0x2_0001_2000, 0x1000));
+        assert!(pool.overlaps(u64::MAX - 0x100, 0x1000));
     }
 }

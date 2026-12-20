@@ -21,4 +21,5 @@ pub struct CustomFsDeviceConfig {
     pub fs_id: String,
     pub backend: Arc<dyn DynFileSystem>,
     pub shm_size: Option<usize>,
+    pub shm_read_only: bool,
 }

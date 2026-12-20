@@ -11,11 +11,17 @@ fn main() -> Result<(), pkg_config::Error> {
         return Ok(());
     }
 
+    #[cfg(feature = "virgl_renderer")]
+    {
+        pkg_config::Config::new().probe("virglrenderer")?;
+    }
+
     #[cfg(feature = "gpu")]
     {
         pkg_config::Config::new().probe("epoxy")?;
         #[cfg(target_os = "linux")]
         pkg_config::Config::new().probe("libdrm")?;
+        #[cfg(not(feature = "virgl_renderer"))]
         pkg_config::Config::new().probe("virglrenderer")?;
     }
 
