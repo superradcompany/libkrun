@@ -96,7 +96,7 @@ use devices::virtio::{MemoryAccessDomain, MemoryAccessMode};
 
 use crate::resources::VcpuPlacementResult;
 use arch::{ArchMemoryInfo, InitrdConfig};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crossbeam_channel::Sender;
 #[cfg(all(
     any(target_arch = "aarch64", target_arch = "riscv64"),
@@ -2356,7 +2356,7 @@ impl Vmm {
         &self.vm
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub fn add_mapping(
         &self,
         reply_sender: Sender<bool>,
@@ -2368,7 +2368,7 @@ impl Vmm {
             .add_mapping(reply_sender, host_addr, guest_addr, len);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub fn add_mapping_with_writable(
         &self,
         reply_sender: Sender<bool>,
@@ -2381,7 +2381,7 @@ impl Vmm {
             .add_mapping_with_writable(reply_sender, host_addr, guest_addr, len, writable);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub fn remove_mapping(&self, reply_sender: Sender<bool>, guest_addr: u64, len: u64) {
         self.vm.remove_mapping(reply_sender, guest_addr, len);
     }
