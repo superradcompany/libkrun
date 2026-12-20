@@ -313,6 +313,12 @@ pub struct ConsoleBuilder {
     pub(crate) gpu_virgl_flags: Option<u32>,
     #[cfg(feature = "gpu")]
     pub(crate) gpu_shm_size: Option<usize>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_wayland_socket: Option<PathBuf>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_inherit_host_display_env: Option<bool>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_allow_fallback: Option<bool>,
 }
 
 /// Options for one named virtio-console port.
@@ -1214,6 +1220,38 @@ impl ConsoleBuilder {
     #[cfg(feature = "gpu")]
     pub fn gpu_shm_size(mut self, size: usize) -> Self {
         self.gpu_shm_size = Some(size);
+        self
+    }
+
+    /// Set an explicit Wayland socket path for `virtio-gpu` cross-domain proxying.
+    ///
+    /// Overrides `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. Combine with
+    /// [`Self::gpu_inherit_host_display_env`]`(false)` to prevent the guest from accessing
+    /// ambient host X11, PipeWire, or unrestricted Wayland sockets.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_wayland_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.gpu_wayland_socket = Some(path.into());
+        self
+    }
+
+    /// Control whether `virtio-gpu` discovers host display sockets from ambient environment
+    /// variables (`$XDG_RUNTIME_DIR`, `$WAYLAND_DISPLAY`, `$DISPLAY`, `$PIPEWIRE_*`).
+    ///
+    /// Defaults to `true`. Set to `false` for isolated/sandboxed VMs so only explicitly
+    /// configured display channels (such as [`Self::gpu_wayland_socket`]) are exposed.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_inherit_host_display_env(mut self, inherit: bool) -> Self {
+        self.gpu_inherit_host_display_env = Some(inherit);
+        self
+    }
+
+    /// Control whether `virtio-gpu` may silently fall back to `VIRGLRENDERER_NO_VIRGL`
+    /// without cross-domain channels if initialization with the requested `virgl_flags` fails.
+    ///
+    /// Defaults to `true`.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_allow_fallback(mut self, allow: bool) -> Self {
+        self.gpu_allow_fallback = Some(allow);
         self
     }
 

@@ -2060,6 +2060,11 @@ pub fn build_microvm_paused(
         let display_backend = vm_resources
             .display_backend
             .unwrap_or_else(|| NoopDisplayBackend::into_display_backend(None));
+        let gpu_config = devices::virtio::gpu::GpuConfig {
+            wayland_socket: vm_resources.gpu_wayland_socket.clone(),
+            inherit_host_display_env: vm_resources.gpu_inherit_host_display_env,
+            allow_fallback: vm_resources.gpu_allow_fallback,
+        };
 
         attach_gpu_device(
             &mut vmm,
@@ -2068,9 +2073,10 @@ pub fn build_microvm_paused(
             export_table.clone(),
             intc.clone(),
             virgl_flags,
+            gpu_config,
             Box::from(&vm_resources.displays[..]),
             display_backend,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             _sender.clone(),
         )?;
     }
@@ -4826,18 +4832,20 @@ fn attach_gpu_device(
     #[cfg(not(feature = "tee"))] mut export_table: Option<ExportTable>,
     intc: IrqChip,
     virgl_flags: u32,
+    gpu_config: devices::virtio::gpu::GpuConfig,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
-    #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] map_sender: Sender<WorkerMessage>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let gpu = Arc::new(Mutex::new(
-        devices::virtio::Gpu::new(
+        devices::virtio::Gpu::with_config(
             virgl_flags,
+            gpu_config,
             displays,
             display_backend,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             map_sender,
         )
         .unwrap(),

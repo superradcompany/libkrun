@@ -9,7 +9,6 @@
 
 use std::cmp::min;
 use std::convert::TryFrom;
-use std::io::Error as SysError;
 use std::io::IoSliceMut;
 use std::mem::size_of;
 use std::os::raw::c_char;
@@ -25,7 +24,6 @@ use std::sync::Arc;
 
 use log::debug;
 use log::error;
-use log::warn;
 
 use crate::generated::virgl_debug_callback_bindings::*;
 use crate::generated::virgl_renderer_bindings::*;
@@ -40,8 +38,14 @@ use crate::rutabaga_utils::*;
 
 type Query = virgl_renderer_export_query;
 
+static VIRGL_INIT_ONCE: AtomicBool = AtomicBool::new(false);
+
 /// The virtio-gpu backend state tracker which supports accelerated rendering.
-pub struct VirglRenderer {}
+pub struct VirglRenderer {
+    cookie: *mut RutabagaCookie,
+    no_virgl: bool,
+    fence_handler: RutabagaFenceHandler,
+}
 
 struct VirglRendererContext {
     ctx_id: u32,
@@ -291,21 +295,11 @@ impl VirglRenderer {
         fence_handler: RutabagaFenceHandler,
         render_server_fd: Option<SafeDescriptor>,
     ) -> RutabagaResult<Box<dyn RutabagaComponent>> {
-        if cfg!(debug_assertions) {
-            let ret = unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) };
-            if ret == -1 {
-                warn!(
-                    "unable to dup2 stdout to stderr: {}",
-                    SysError::last_os_error()
-                );
-            }
-        }
-
         // virglrenderer is a global state backed library that uses thread bound OpenGL contexts.
-        // Initialize it only once and use the non-send/non-sync Renderer struct to keep things tied
-        // to whichever thread called this function first.
-        static INIT_ONCE: AtomicBool = AtomicBool::new(false);
-        if INIT_ONCE
+        // Allow only one live instance at a time and release the guard in `Drop` after
+        // `virgl_renderer_cleanup` completes so callers (e.g. snapshot/resume cycles) can
+        // re-initialize a fresh renderer in the same process.
+        if VIRGL_INIT_ONCE
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Acquire)
             .is_err()
         {
@@ -314,13 +308,9 @@ impl VirglRenderer {
 
         unsafe { virgl_set_debug_callback(Some(debug_callback)) };
 
-        // Cookie is intentionally never freed because virglrenderer never gets uninitialized.
-        // Otherwise, Resource and Context would become invalid because their lifetime is not tied
-        // to the Renderer instance. Doing so greatly simplifies the ownership for users of this
-        // library.
         let cookie = Box::into_raw(Box::new(RutabagaCookie {
             render_server_fd,
-            fence_handler: Some(fence_handler),
+            fence_handler: Some(fence_handler.clone()),
             debug_handler: None,
         }));
 
@@ -335,13 +325,20 @@ impl VirglRenderer {
             )
         };
 
-        // If the initialization failed, allow the users to try again.
+        // If the initialization failed, free the cookie and allow callers to try again.
         if ret != 0 {
-            INIT_ONCE.store(false, Ordering::Release);
+            unsafe {
+                drop(Box::from_raw(cookie));
+            }
+            VIRGL_INIT_ONCE.store(false, Ordering::Release);
         }
 
         ret_to_res(ret)?;
-        Ok(Box::new(VirglRenderer {}))
+        Ok(Box::new(VirglRenderer {
+            cookie,
+            no_virgl: virglrenderer_flags.is_no_virgl(),
+            fence_handler,
+        }))
     }
 
     #[allow(unused_variables)]
@@ -420,14 +417,17 @@ impl VirglRenderer {
 
 impl Drop for VirglRenderer {
     fn drop(&mut self) {
-        // Safe because virglrenderer is initialized.
+        // Safe because virglrenderer is initialized and `self.cookie` was allocated by
+        // `Box::into_raw` in `VirglRenderer::init`.
         //
         // This invalidates all context ids and resource ids.  It is fine because struct Rutabaga
         // makes sure contexts and resources are dropped before this is reached.  Even if it did
         // not, virglrenderer is designed to deal with invalid ids safely.
         unsafe {
             virgl_renderer_cleanup(null_mut());
+            drop(Box::from_raw(self.cookie));
         }
+        VIRGL_INIT_ONCE.store(false, Ordering::Release);
     }
 }
 
@@ -459,6 +459,15 @@ impl RutabagaComponent for VirglRenderer {
     }
 
     fn create_fence(&mut self, fence: RutabagaFence) -> RutabagaResult<()> {
+        if self.no_virgl {
+            // Without OpenGL/virgl context 0, virglrenderer has no global fence timeline
+            // (per-context fences use `VirglRendererContext::context_create_fence`).
+            // Global commands that carry `VIRTIO_GPU_FLAG_FENCE` (such as resource unref
+            // or blob cleanup) complete synchronously in the control queue handler, so
+            // retire the global fence immediately.
+            self.fence_handler.call(fence);
+            return Ok(());
+        }
         let ret = unsafe { virgl_renderer_create_fence(fence.fence_id as i32, fence.ctx_id) };
         ret_to_res(ret)
     }
@@ -812,5 +821,35 @@ impl RutabagaComponent for VirglRenderer {
         };
         ret_to_res(ret)?;
         Ok(Box::new(VirglRendererContext { ctx_id }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    #[test]
+    fn no_virgl_global_fence_retires_immediately() {
+        let signaled = Arc::new(AtomicU64::new(0));
+        let signaled_clone = signaled.clone();
+        let fence_handler = RutabagaFenceHandler::new(move |fence: RutabagaFence| {
+            signaled_clone.store(fence.fence_id, Ordering::Release);
+        });
+        let flags = VirglRendererFlags::new()
+            .use_virgl(false)
+            .use_external_blob(true);
+        let mut renderer = VirglRenderer::init(flags, fence_handler, None)
+            .expect("VirglRenderer::init with VIRGLRENDERER_NO_VIRGL");
+        renderer
+            .create_fence(RutabagaFence {
+                flags: RUTABAGA_FLAG_FENCE,
+                fence_id: 7,
+                ctx_id: 0,
+                ring_idx: 0,
+            })
+            .expect("global fence under VIRGLRENDERER_NO_VIRGL must succeed");
+        assert_eq!(signaled.load(Ordering::Acquire), 7);
     }
 }

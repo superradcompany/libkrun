@@ -712,6 +712,18 @@ impl VmBuilder {
             if let Some(shm_size) = self.console.gpu_shm_size {
                 vmr.set_gpu_shm_size(shm_size);
             }
+
+            if let Some(wayland_socket) = self.console.gpu_wayland_socket {
+                vmr.set_gpu_wayland_socket(wayland_socket);
+            }
+
+            if let Some(inherit) = self.console.gpu_inherit_host_display_env {
+                vmr.set_gpu_inherit_host_display_env(inherit);
+            }
+
+            if let Some(allow_fallback) = self.console.gpu_allow_fallback {
+                vmr.set_gpu_allow_fallback(allow_fallback);
+            }
         }
 
         // Apply console port configuration

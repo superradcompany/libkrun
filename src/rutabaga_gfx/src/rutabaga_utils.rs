@@ -452,6 +452,11 @@ impl VirglRendererFlags {
         self.set_flag(VIRGLRENDERER_USE_ASYNC_FENCE_CB, v)
     }
 
+    /// Returns whether virgl/OpenGL context-0 rendering is disabled (`VIRGLRENDERER_NO_VIRGL`).
+    pub fn is_no_virgl(self) -> bool {
+        (self.0 & VIRGLRENDERER_NO_VIRGL) != 0
+    }
+
     pub fn use_render_server(self, v: bool) -> VirglRendererFlags {
         self.set_flag(VIRGLRENDERER_RENDER_SERVER, v)
     }

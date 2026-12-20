@@ -212,6 +212,14 @@ pub trait VirtioDevice: AsAny + Send {
         false
     }
 
+    /// Non-destructively checks whether this device can capture reversible state right now.
+    ///
+    /// Checked before quiescing the device (stopping workers or tearing down host backends) so
+    /// rejected snapshot attempts leave a live VM completely undisturbed.
+    fn can_capture_state(&self) -> Result<(), VirtioStateError> {
+        Ok(())
+    }
+
     /// Stops dequeuing new work and returns every queue after consumed work is terminal.
     ///
     /// Devices that implement this operation must leave themselves inactive. The transport owns

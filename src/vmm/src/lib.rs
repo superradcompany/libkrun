@@ -883,6 +883,32 @@ impl Vmm {
         Ok(supported)
     }
 
+    /// Non-destructively verifies whether one configured virtio device can capture reversible
+    /// state right now (before quiescing any device on the VM).
+    #[cfg(feature = "blk")]
+    pub fn virtio_device_can_capture_state(&self, device_type: u32, device_id: &str) -> Result<()> {
+        let bus_device = self
+            .mmio_device_manager
+            .get_device(DeviceType::Virtio(device_type), device_id)
+            .ok_or_else(|| Error::DeviceStateNotFound(device_id.to_string()))?;
+        let mut bus_device = bus_device
+            .lock()
+            .map_err(|_| Error::DeviceState("MMIO device mutex is poisoned".to_string()))?;
+        let transport = bus_device
+            .as_mut_any()
+            .downcast_mut::<MmioTransport>()
+            .ok_or_else(|| Error::DeviceState("device is not on virtio-mmio".to_string()))?;
+        let device = transport.locked_device();
+        if !device.supports_quiesce() {
+            return Err(Error::DeviceState(format!(
+                "virtio device {device_id} does not support reversible quiescence"
+            )));
+        }
+        device
+            .can_capture_state()
+            .map_err(|error| Error::DeviceState(error.to_string()))
+    }
+
     /// Quiesces and captures one destination-recreated virtio device.
     #[cfg(feature = "blk")]
     pub fn capture_virtio_device_state(
@@ -917,6 +943,12 @@ impl Vmm {
                 "virtio device {device_id} does not support reversible quiescence"
             )));
         }
+        // Check non-destructively before quiescing so a rejected capture (e.g. active GPU
+        // resources/contexts) never tears down the worker or wedges the live VM.
+        transport
+            .locked_device()
+            .can_capture_state()
+            .map_err(|error| Error::DeviceState(error.to_string()))?;
 
         self.quiesced_virtio_devices
             .insert((device_type, device_id.to_string()));

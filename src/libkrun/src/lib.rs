@@ -2951,9 +2951,9 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         }
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if ctx_cfg.gpu_virgl_flags.is_some() {
-        vmm::worker::start_worker_thread(_vmm.clone(), _receiver).unwrap();
+        vmm::worker::start_worker_thread(_vmm.clone(), _receiver.clone()).unwrap();
     }
 
     #[cfg(target_arch = "x86_64")]
