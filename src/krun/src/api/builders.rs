@@ -198,6 +198,7 @@ pub struct FsBuilder {
     pub(crate) configs: Vec<FsConfig>,
     current_tag: Option<String>,
     current_shm_size: Option<usize>,
+    current_shm_read_only: bool,
 }
 
 /// Configuration for a single filesystem mount.
@@ -214,6 +215,7 @@ pub enum FsConfig {
         tag: String,
         backend: Box<dyn DynFileSystem + Send + Sync>,
         shm_size: Option<usize>,
+        shm_read_only: bool,
     },
 }
 
@@ -946,6 +948,7 @@ impl FsBuilder {
             configs: Vec::new(),
             current_tag: None,
             current_shm_size: None,
+            current_shm_read_only: false,
         }
     }
 
@@ -976,6 +979,7 @@ impl FsBuilder {
             .take()
             .unwrap_or_else(|| format!("fs{}", self.configs.len()));
         let shm_size = self.current_shm_size.take();
+        self.current_shm_read_only = false;
 
         self.configs.push(FsConfig::Path {
             tag,
@@ -991,6 +995,12 @@ impl FsBuilder {
         self
     }
 
+    /// Register the DAX shared memory aperture read-only (`KVM_MEM_READONLY`) for the next mount.
+    pub fn shm_read_only(mut self, read_only: bool) -> Self {
+        self.current_shm_read_only = read_only;
+        self
+    }
+
     /// Use a custom filesystem backend.
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     pub fn custom(mut self, backend: Box<dyn DynFileSystem + Send + Sync>) -> Self {
@@ -999,11 +1009,13 @@ impl FsBuilder {
             .take()
             .unwrap_or_else(|| format!("fs{}", self.configs.len()));
         let shm_size = self.current_shm_size.take();
+        let shm_read_only = std::mem::take(&mut self.current_shm_read_only);
 
         self.configs.push(FsConfig::Custom {
             tag,
             backend,
             shm_size,
+            shm_read_only,
         });
         self
     }
@@ -1608,12 +1620,19 @@ mod tests {
         let builder = FsBuilder::new()
             .tag("share")
             .shm_size(64 << 20)
+            .shm_read_only(true)
             .custom(Box::new(DummyFs));
 
         match &builder.configs[0] {
-            FsConfig::Custom { tag, shm_size, .. } => {
+            FsConfig::Custom {
+                tag,
+                shm_size,
+                shm_read_only,
+                ..
+            } => {
                 assert_eq!(tag, "share");
                 assert_eq!(*shm_size, Some(64 << 20));
+                assert!(*shm_read_only);
             }
             _ => panic!("expected a custom filesystem config"),
         }
