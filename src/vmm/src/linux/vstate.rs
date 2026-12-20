@@ -22,6 +22,7 @@ use std::os::unix::io::RawFd;
 use std::env;
 use std::result;
 use std::sync::atomic::{fence, Ordering};
+use std::sync::Arc;
 use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
@@ -539,7 +540,7 @@ struct MappedMemoryRegion {
 
 /// A wrapper around creating and using a VM.
 pub struct Vm {
-    fd: VmFd,
+    fd: Arc<VmFd>,
     next_mem_slot: u32,
     memory_regions: Vec<MappedMemoryRegion>,
     dirty_tracking: bool,
@@ -580,7 +581,7 @@ impl Vm {
             arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
             dirty_tracking: false,
@@ -623,7 +624,7 @@ impl Vm {
         };
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
             dirty_tracking: false,
@@ -670,7 +671,7 @@ impl Vm {
         vm_fd.enable_cap(&cap).map_err(Error::VmApicBusClockRate)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             memory_regions: Vec::new(),
             dirty_tracking: false,
@@ -980,6 +981,12 @@ impl Vm {
     /// Gets a reference to the kvm file descriptor owned by this VM.
     pub fn fd(&self) -> &VmFd {
         &self.fd
+    }
+
+    /// Returns a cloned handle to the KVM VM file descriptor for worker threads that must
+    /// issue KVM ioctls without locking `Mutex<Vmm>`.
+    pub fn fd_arc(&self) -> Arc<VmFd> {
+        Arc::clone(&self.fd)
     }
 
     #[allow(unused)]

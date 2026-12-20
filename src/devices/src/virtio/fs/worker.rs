@@ -112,7 +112,8 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
             &EpollEvent::new(EventSet::IN, STOP_EVENT),
         );
 
-        loop {
+        let mut stop_requested = false;
+        while !stop_requested {
             let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
@@ -131,10 +132,10 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                         let event_set = event.event_set();
                         match source {
                             HPQ_EVENT if event_set.contains(EventSet::IN) => {
-                                self.handle_event(HPQ_INDEX);
+                                stop_requested = self.handle_event(HPQ_INDEX);
                             }
                             REQ_EVENT if event_set.contains(EventSet::IN) => {
-                                self.handle_event(REQ_INDEX);
+                                stop_requested = self.handle_event(REQ_INDEX);
                             }
                             STOP_EVENT if event_set.contains(EventSet::IN) => {
                                 unreachable!("stop events are handled before queue events");
@@ -144,6 +145,9 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                                     "Received unknown event: {event_set:?} from fd: {source:?}"
                                 );
                             }
+                        }
+                        if stop_requested {
+                            break;
                         }
                     }
                 }
@@ -160,7 +164,10 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
         }
     }
 
-    fn handle_event(&mut self, queue_index: usize) {
+    /// Processes queued FUSE requests on `queue_index`, returning `true` when `stop_fd` was
+    /// observed and consumed so the worker loop exits immediately instead of parking in
+    /// `epoll.wait` after draining the stop event.
+    fn handle_event(&mut self, queue_index: usize) -> bool {
         debug!("Fs: queue event: {queue_index}");
         if let Err(e) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {e:?}");
@@ -175,7 +182,7 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                 // Re-enable guest notification before returning ownership. The queue cursors are
                 // captured by the transport after the worker joins.
                 let _ = self.queues[queue_index].enable_notification(&self.mem);
-                return;
+                return true;
             }
 
             if !self.queues[queue_index]
@@ -185,6 +192,7 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                 break;
             }
         }
+        false
     }
 
     fn process_queue(&mut self, queue_index: usize) -> bool {
@@ -384,5 +392,94 @@ mod tests {
         let (used_len, reply) = complete(Opcode::Access as u32, &[], 128);
         assert_eq!(used_len, 0);
         assert!(reply.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn worker_exits_when_stop_arrives_during_request_processing() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct BlockingFs {
+            entered: mpsc::Sender<()>,
+            release: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl FileSystem for BlockingFs {
+            type Inode = u64;
+            type Handle = u64;
+
+            fn access(&self, _ctx: Context, _inode: u64, _mask: u32) -> io::Result<()> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let hpq = VirtQueue::new(GuestAddress(0x0000), &mem, 8);
+        let reqq = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let header = InHeader {
+            len: (size_of::<InHeader>() + size_of::<AccessIn>()) as u32,
+            opcode: Opcode::Access as u32,
+            unique: 7,
+            nodeid: 1,
+            ..Default::default()
+        };
+        mem.write_obj(header, GuestAddress(0x8000)).unwrap();
+        mem.write_slice(
+            AccessIn::default().as_slice(),
+            GuestAddress(0x8000 + size_of::<InHeader>() as u64),
+        )
+        .unwrap();
+        reqq.dtable[0].set(0x8000, header.len, VIRTQ_DESC_F_NEXT, 1);
+        reqq.dtable[1].set(0x9000, 128, VIRTQ_DESC_F_WRITE, 0);
+        reqq.avail.ring[0].set(0);
+        reqq.avail.idx.set(1);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fs = Arc::new(BlockingFs {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let hpq_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let req_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let stop_fd = EventFd::new(EFD_NONBLOCK).unwrap();
+        let stop_signal = stop_fd.try_clone().unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "test-fs-stop".into()).unwrap();
+
+        let worker = FsWorker::new(
+            fs,
+            vec![hpq.create_queue(), reqq.create_queue()],
+            vec![hpq_evt, Arc::clone(&req_evt)],
+            interrupt,
+            mem,
+            None,
+            stop_fd,
+            Arc::new(AtomicI32::new(0)),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            None,
+            0,
+        );
+        let handle = worker.run();
+
+        // Trigger request processing, wait until the worker is mid-request inside `process_queue`,
+        // then signal stop before releasing the request so `process_queue` consumes `stop_fd`.
+        req_evt.write(1).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must enter FUSE request handler");
+        stop_signal.write(1).unwrap();
+        release_tx.send(()).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("FsWorker must exit promptly after consuming stop_fd inside process_queue");
     }
 }
