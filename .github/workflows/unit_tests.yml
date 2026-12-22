@@ -37,6 +37,9 @@ jobs:
       - name: Network builder rate-limit tests
         run: cargo test --locked -p msb_krun --features net network_rate_limiters
 
+      - name: Serial output test
+        run: cargo test --locked --manifest-path src/vmm/Cargo.toml serial_output_waits_for_a_full_nonblocking_descriptor
+
       - name: Nested execution-state admission test
         run: cargo test --locked --manifest-path src/vmm/Cargo.toml nested_execution_refusal_precedes_backend_work
 
