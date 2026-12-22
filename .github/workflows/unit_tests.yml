@@ -55,6 +55,9 @@ jobs:
       - name: Virtio descriptor consume test
         run: cargo test --locked -p msb_krun_devices writer_consume_truncates_the_final_slice
 
+      - name: Virtio-console early SIGWINCH test
+        run: cargo test --locked -p msb_krun_devices --lib console_drains_sigwinch_while_inactive
+
   unit-tests-windows-x86_64:
     name: Unit tests (Windows x86_64)
     runs-on: windows-latest

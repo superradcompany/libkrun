@@ -107,14 +107,14 @@ impl Subscriber for Console {
     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
         let source = event.fd();
 
-        let control_rxq = eventfd_pollable(&self.queue_events[CONTROL_RXQ_INDEX]);
-        let control_txq = eventfd_pollable(&self.queue_events[CONTROL_TXQ_INDEX]);
-        let control_rxq_control = eventfd_pollable(self.control.queue_evt());
-
         let activate_evt = eventfd_pollable(&self.activate_evt);
         let sigwinch_evt = eventfd_pollable(&self.sigwinch_evt);
 
         if self.is_activated() {
+            let control_rxq = eventfd_pollable(&self.queue_events[CONTROL_RXQ_INDEX]);
+            let control_txq = eventfd_pollable(&self.queue_events[CONTROL_TXQ_INDEX]);
+            let control_rxq_control = eventfd_pollable(self.control.queue_evt());
+
             let mut raise_irq = false;
 
             if source == control_txq {
@@ -144,6 +144,12 @@ impl Subscriber for Console {
             if raise_irq {
                 self.device_state.signal_used_queue();
             }
+        } else if source == sigwinch_evt {
+            // Level-triggered: an unread eventfd would wake the event loop forever.
+            if let Err(e) = self.sigwinch_evt.read() {
+                error!("Failed to read the sigwinch event: {e:?}");
+            }
+            debug!("console: SIGWINCH ignored, the device is not activated");
         } else {
             warn!("console: The device is not yet activated. Spurious event received: {source:?}");
         }
