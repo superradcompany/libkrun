@@ -40,6 +40,9 @@ jobs:
       - name: Nested execution-state admission test
         run: cargo test --locked --manifest-path src/vmm/Cargo.toml nested_execution_refusal_precedes_backend_work
 
+      - name: Serial console without input test
+        run: cargo test --locked --manifest-path src/vmm/Cargo.toml com1_output_works_without_serial_input
+
       - name: Kernel command-line clock ordering tests
         run: cargo test --locked --manifest-path src/vmm/Cargo.toml initial_kernel_cmdline
 

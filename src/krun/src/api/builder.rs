@@ -724,6 +724,9 @@ impl VmBuilder {
             vmr.disable_implicit_console = true;
         }
 
+        #[cfg(not(target_os = "windows"))]
+        apply_serial_consoles(&mut vmr, &self.console.serials);
+
         // Apply network configuration
         #[cfg(feature = "net")]
         for (i, config) in self.net.configs.into_iter().enumerate() {
@@ -1171,6 +1174,20 @@ fn validate_cmdline_env(key: &str, value: &str) -> std::result::Result<(), &'sta
         return Err("the key contains whitespace");
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_serial_consoles(
+    vmr: &mut VmResources,
+    serials: &[(std::os::fd::RawFd, std::os::fd::RawFd)],
+) {
+    for &(input_fd, output_fd) in serials {
+        vmr.serial_consoles
+            .push(vmm::resources::SerialConsoleConfig {
+                input_fd,
+                output_fd,
+            });
+    }
 }
 
 #[cfg(not(feature = "tee"))]
@@ -1885,6 +1902,23 @@ mod tests {
 
         limit.set_target_bytes(128 * 1024 * 1024).unwrap();
         assert_eq!(configured.target_bytes(), 128 * 1024 * 1024);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn serial_consoles_are_opt_in_and_kept_in_order() {
+        let mut vmr = VmResources::default();
+        apply_serial_consoles(&mut vmr, &ConsoleBuilder::new().serials);
+        assert!(vmr.serial_consoles.is_empty());
+
+        let console = ConsoleBuilder::new().serial(-1, 7).serial(3, 4);
+        apply_serial_consoles(&mut vmr, &console.serials);
+        let fds: Vec<_> = vmr
+            .serial_consoles
+            .iter()
+            .map(|s| (s.input_fd, s.output_fd))
+            .collect();
+        assert_eq!(fds, vec![(-1, 7), (3, 4)]);
     }
 
     #[test]
