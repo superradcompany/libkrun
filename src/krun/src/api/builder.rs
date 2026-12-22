@@ -9,6 +9,7 @@ use std::sync::Arc;
 use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use vmm::resources::VirtioConsoleConfigMode;
 use vmm::resources::VmResources;
+use vmm::vmm_config::external_kernel::{ExternalKernel, KernelFormat};
 use vmm::vmm_config::machine_config::VmConfig;
 use vmm::vmm_config::machine_config::VmConfigError;
 
@@ -624,6 +625,10 @@ impl VmBuilder {
         vmr.set_vm_config(&vm_config)
             .map_err(|err| map_vm_config_error(&self.machine, err))?;
 
+        if let Some(external_kernel) = external_kernel(&self.kernel)? {
+            vmr.set_external_kernel(external_kernel);
+        }
+
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             vmr.vcpu_affinity = self.machine.vcpu_affinity;
@@ -977,6 +982,40 @@ fn map_vm_config_error(machine: &MachineBuilder, err: VmConfigError) -> Error {
         )),
         VmConfigError::MaxCapacityUnsupported => Error::Config(ConfigError::MaxCapacityUnsupported),
     }
+}
+
+fn external_kernel(kernel: &KernelBuilder) -> Result<Option<ExternalKernel>> {
+    let Some((path, format)) = &kernel.kernel else {
+        return Ok(None);
+    };
+    if cfg!(feature = "tee") {
+        return Err(Error::Config(ConfigError::Kernel(
+            "an external kernel is not supported with TEE".to_string(),
+        )));
+    }
+    if kernel.krunfw_path.is_some() {
+        return Err(Error::Config(ConfigError::Kernel(
+            "an external kernel cannot be combined with krunfw_path".to_string(),
+        )));
+    }
+    // load_external_kernel() reaches unreachable!() on a raw x86_64 image.
+    if cfg!(target_arch = "x86_64") && matches!(format, KernelFormat::Raw) {
+        return Err(Error::Config(ConfigError::Kernel(
+            "raw kernel images are not supported on x86_64".to_string(),
+        )));
+    }
+    let initramfs_size = match &kernel.initramfs_path {
+        Some(initramfs_path) => std::fs::metadata(initramfs_path)?.len(),
+        None => 0,
+    };
+    Ok(Some(ExternalKernel {
+        path: path.clone(),
+        format: format.clone(),
+        initramfs_path: kernel.initramfs_path.clone(),
+        initramfs_size,
+        // `None` keeps the command line that `Vm` builds.
+        cmdline: None,
+    }))
 }
 
 fn validate_numa_topology(machine: &MachineBuilder) -> Result<()> {
@@ -1960,5 +1999,53 @@ mod tests {
             .build()
             .unwrap();
         assert!(vm.device_state_codec().decode(&encoded).is_err());
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn external_kernel_carries_the_initramfs() {
+        let initramfs =
+            std::env::temp_dir().join(format!("msb-krun-initramfs-{}", std::process::id()));
+        std::fs::write(&initramfs, [0u8; 42]).unwrap();
+        let kernel = KernelBuilder::new()
+            .kernel("vmlinux", KernelFormat::Elf)
+            .initramfs_path(&initramfs);
+
+        let external = external_kernel(&kernel)
+            .unwrap()
+            .expect("an external kernel");
+        std::fs::remove_file(&initramfs).unwrap();
+
+        assert_eq!(external.path, std::path::PathBuf::from("vmlinux"));
+        assert!(matches!(external.format, KernelFormat::Elf));
+        assert_eq!(external.initramfs_path, Some(initramfs));
+        assert_eq!(external.initramfs_size, 42);
+        assert!(external.cmdline.is_none());
+    }
+
+    #[test]
+    fn build_rejects_external_kernel_with_krunfw_path() {
+        let err = VmBuilder::new()
+            .kernel(|k| {
+                k.krunfw_path("libkrunfw.so.5")
+                    .kernel("vmlinux", KernelFormat::Elf)
+            })
+            .build()
+            .err()
+            .expect("an external kernel and libkrunfw are mutually exclusive");
+
+        assert!(matches!(err, Error::Config(ConfigError::Kernel(_))));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn build_rejects_raw_external_kernel_on_x86_64() {
+        let err = VmBuilder::new()
+            .kernel(|k| k.kernel("vmlinux", KernelFormat::Raw))
+            .build()
+            .err()
+            .expect("the x86_64 VMM cannot load a raw external kernel");
+
+        assert!(matches!(err, Error::Config(ConfigError::Kernel(_))));
     }
 }

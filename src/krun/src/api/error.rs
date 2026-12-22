@@ -63,6 +63,9 @@ pub enum ConfigError {
     /// Invalid kernel bundle.
     InvalidKernelBundle(String),
 
+    /// Invalid external kernel configuration.
+    Kernel(String),
+
     /// Network configuration error.
     Network(String),
 
@@ -160,6 +163,7 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::MissingKernel => write!(f, "missing kernel configuration"),
             ConfigError::InvalidKernelBundle(s) => write!(f, "invalid kernel bundle: {}", s),
+            ConfigError::Kernel(s) => write!(f, "kernel: {}", s),
             ConfigError::Network(s) => write!(f, "network: {}", s),
             ConfigError::Filesystem(s) => write!(f, "filesystem: {}", s),
             ConfigError::Block(s) => write!(f, "block device: {}", s),
