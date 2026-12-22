@@ -54,8 +54,8 @@ pub use builders::VsockBuilder;
 pub use builders::WritebackLimit;
 pub use builders::{
     ConsoleBuilder, ConsolePortOptions, ExecBuilder, HostCpuId, HostMemoryPolicy, KernelBuilder,
-    MachineBuilder, MemoryPlacementResult, NumaBuilder, NumaDistance, NumaNodeBuilder,
-    NumaNodeConfig, NumaTopology, PlacementReport, VcpuPlacementResult,
+    KernelFormat, MachineBuilder, MemoryPlacementResult, NumaBuilder, NumaDistance,
+    NumaNodeBuilder, NumaNodeConfig, NumaTopology, PlacementReport, VcpuPlacementResult,
 };
 #[cfg(feature = "blk")]
 pub use devices::virtio::block::{ImageType as BlockImageFormat, SyncMode as BlockSyncMode};

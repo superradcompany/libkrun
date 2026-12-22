@@ -2265,6 +2265,7 @@ pub unsafe extern "C" fn krun_set_kernel(
     let external_kernel = ExternalKernel {
         path,
         format,
+        pvh_boot: false,
         initramfs_path,
         initramfs_size,
         cmdline,

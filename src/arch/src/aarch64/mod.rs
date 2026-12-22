@@ -72,7 +72,7 @@ pub fn arch_memory_regions(
         shm_start_addr,
         page_size,
         fdt_addr,
-        initrd_addr: fdt_addr - initrd_size,
+        initrd_addr: fdt_addr.saturating_sub(initrd_size),
         firmware_addr: FIRMWARE_START,
     };
     let regions = if let Some(firmware_size) = firmware_size {

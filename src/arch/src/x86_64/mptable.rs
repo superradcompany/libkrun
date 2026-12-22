@@ -47,7 +47,7 @@ unsafe impl ByteValued for MpfIntelWrapper {}
 // MP floating pointer lives where Linux scans for it; the larger MP
 // configuration table sits lower in base memory and is referenced by physptr.
 const MP_FLOATING_POINTER_START: u64 = 0x9fc00;
-const MPTABLE_START: u64 = 0x9d000;
+pub const MPTABLE_START: u64 = 0x9d000;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
