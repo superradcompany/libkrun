@@ -24,6 +24,9 @@ jobs:
       - name: Unit tests
         run: cargo test
 
+      - name: x86_64 e820 RAM sizes test
+        run: cargo test --locked -p msb_krun_arch --lib e820_ram_ends_at_ram_last_addr
+
       - name: Virtio-fs completion lengths
         run: cargo test --locked -p msb_krun_devices --lib virtio::fs::worker::tests
 

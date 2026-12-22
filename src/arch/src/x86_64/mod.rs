@@ -308,7 +308,7 @@ pub fn configure_system(
             himem_start.raw_value(),
             // it's safe to use unchecked_offset_from because
             // mem_end > himem_start
-            last_addr.unchecked_offset_from(himem_start) + 1,
+            last_addr.unchecked_offset_from(himem_start),
             E820_RAM,
         )?;
     } else {
@@ -327,7 +327,7 @@ pub fn configure_system(
                 first_addr_past_32bits.raw_value(),
                 // it's safe to use unchecked_offset_from because
                 // mem_end > first_addr_past_32bits
-                last_addr.unchecked_offset_from(first_addr_past_32bits) + 1,
+                last_addr.unchecked_offset_from(first_addr_past_32bits),
                 E820_RAM,
             )?;
         }
@@ -471,6 +471,31 @@ mod tests {
             KVM_IOAPIC_NUM_PINS,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn e820_ram_ends_at_ram_last_addr() {
+        // Below and above the 32-bit gap.
+        for mem_size in [128 << 20, 3330 << 20] {
+            let (info, regions) =
+                arch_memory_regions(mem_size, Some(KERNEL_LOAD_ADDR), KERNEL_SIZE, 0, None);
+            let gm = GuestMemoryMmap::from_ranges(&regions).unwrap();
+            configure_system(
+                &gm,
+                &info,
+                GuestAddress(0),
+                0,
+                &None,
+                1,
+                KVM_IOAPIC_NUM_PINS,
+            )
+            .unwrap();
+
+            let params: BootParamsWrapper =
+                gm.read_obj(GuestAddress(layout::ZERO_PAGE_START)).unwrap();
+            let last = params.0.e820_map[params.0.e820_entries as usize - 1];
+            assert_eq!(last.addr + last.size, info.ram_last_addr);
+        }
     }
 
     #[test]
