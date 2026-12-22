@@ -2220,6 +2220,7 @@ impl Vmm {
         _intc: &IrqChip,
         initrd: &Option<InitrdConfig>,
         _smbios_oem_strings: &Option<Vec<String>>,
+        pvh: bool,
     ) -> Result<()> {
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         let _ = (vcpus, initrd);
@@ -2236,9 +2237,12 @@ impl Vmm {
             arch::x86_64::configure_system(
                 &self.guest_memory,
                 &self.arch_memory_info,
-                vm_memory::GuestAddress(arch::x86_64::layout::CMDLINE_START),
-                cmdline_len,
-                initrd,
+                arch::x86_64::SystemBootConfig {
+                    cmdline_addr: vm_memory::GuestAddress(arch::x86_64::layout::CMDLINE_START),
+                    cmdline_size: cmdline_len,
+                    initrd: initrd.as_ref(),
+                    pvh,
+                },
                 vcpus.len() as u8,
                 ioapic_num_pins,
             )
