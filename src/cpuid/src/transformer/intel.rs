@@ -9,6 +9,67 @@ use crate::cpu_leaf::*;
 // unique topology of the next level. This allows 64 logical processors/package.
 const LEAFBH_INDEX1_APICID: u32 = 6;
 
+const XTILECFG: u32 = 1 << 17;
+const XTILEDATA: u32 = 1 << 18;
+const XFEATURE_MASK_XTILE: u32 = XTILECFG | XTILEDATA;
+const AMX_FEATURES_EDX: u32 = (1 << 22) | (1 << 24) | (1 << 25);
+
+// Older KVM kernels can expose XTILECFG without XTILEDATA when the latter
+// requires an explicit xstate permission. XSETBV requires both bits or neither.
+// Do not advertise AMX instructions when their required state is unavailable.
+fn mask_incomplete_amx(entries: &mut [kvm_cpuid_entry2]) {
+    let xcr0 = entries
+        .iter()
+        .find(|entry| entry.function == 0xD && entry.index == 0)
+        .map_or(0, |entry| {
+            (u64::from(entry.edx) << 32) | u64::from(entry.eax)
+        });
+    let xtile = xcr0 as u32 & XFEATURE_MASK_XTILE;
+    if xtile == XFEATURE_MASK_XTILE {
+        return;
+    }
+
+    // CPUID.0DH:0 ECX is the maximum standard-format XSAVE size. Recompute it
+    // from the remaining user-state components when removing XTILE state.
+    // KVM updates the current-size EBX fields when setting the vCPU CPUID.
+    let remaining = xcr0 & !u64::from(XFEATURE_MASK_XTILE);
+    let mut xsave_size = 576; // Legacy region (512 bytes) and XSAVE header (64 bytes).
+    if xtile != 0 {
+        for entry in entries.iter() {
+            if entry.function == 0xD
+                && (2..64).contains(&entry.index)
+                && remaining & (1u64 << entry.index) != 0
+                && entry.ecx & 1 == 0
+            {
+                xsave_size = xsave_size.max(entry.ebx + entry.eax);
+            }
+        }
+    }
+
+    for entry in entries.iter_mut() {
+        match (entry.function, entry.index) {
+            (0x7, 0) => entry.edx &= !AMX_FEATURES_EDX,
+            (0x7, 1) => {
+                entry.eax &= !(1 << 21); // AMX-FP16
+                entry.edx &= !(1 << 8); // AMX-COMPLEX
+            }
+            (0xD, 0) if xtile != 0 => {
+                entry.eax &= !XFEATURE_MASK_XTILE;
+                entry.ebx = entry.ebx.min(xsave_size);
+                entry.ecx = xsave_size;
+            }
+            (0xD, 17 | 18) | (0x1D | 0x1E, _) => {
+                // XTILE state component, tile palette and TMUL information.
+                entry.eax = 0;
+                entry.ebx = 0;
+                entry.ecx = 0;
+                entry.edx = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn update_feature_info_entry(
     entry: &mut kvm_cpuid_entry2,
     vm_spec: &VmSpec,
@@ -53,14 +114,6 @@ pub fn update_kvm_features(entry: &mut kvm_cpuid_entry2, _vm_spec: &VmSpec) -> R
 
 #[cfg(feature = "tdx")]
 pub fn update_0xd_for_tdx(entry: &mut kvm_cpuid_entry2, _vm_spec: &VmSpec) -> Result<(), Error> {
-    // set XSAVE features
-    if entry.function == 0xD && entry.index == 0 {
-        const XFEATURE_MASK_XTILE: u32 = (1 << 17) | (1 << 18);
-        if (entry.eax & XFEATURE_MASK_XTILE) != XFEATURE_MASK_XTILE {
-            entry.eax &= !XFEATURE_MASK_XTILE;
-        }
-    }
-
     if entry.function == 0xD && entry.index == 1 {
         entry.ecx &= !(1 << 15);
         const XFEATURE_MASK_CET: u32 = (1 << 11) | (1 << 12);
@@ -189,6 +242,11 @@ fn update_extended_cache_topology_entry(
 pub struct IntelCpuidTransformer {}
 
 impl CpuidTransformer for IntelCpuidTransformer {
+    fn process_cpuid(&self, cpuid: &mut CpuId, vm_spec: &VmSpec) -> Result<(), Error> {
+        mask_incomplete_amx(cpuid.as_mut_slice());
+        self.process_entries(cpuid, vm_spec)
+    }
+
     fn entry_transformer_fn(&self, entry: &mut kvm_cpuid_entry2) -> Option<EntryTransformerFn> {
         match entry.function {
             leaf_0x1::LEAF_NUM => Some(intel::update_feature_info_entry),
@@ -214,6 +272,189 @@ mod tests {
     use crate::cpu_leaf::leaf_0xb::LEVEL_TYPE_THREAD;
     use crate::transformer::VmSpec;
     use kvm_bindings::kvm_cpuid_entry2;
+
+    #[test]
+    fn test_mask_incomplete_amx() {
+        const OTHER_EDX: u32 = 1 << 10;
+        const OTHER_EAX: u32 = 1 << 4;
+        const OTHER_XCR0: u32 = 7;
+        for xtile in [0, XTILECFG, XTILEDATA, XFEATURE_MASK_XTILE] {
+            let size = if xtile & XTILEDATA != 0 {
+                9088
+            } else if xtile & XTILECFG != 0 {
+                896
+            } else {
+                832
+            };
+            let mut cpuid = CpuId::new(8).unwrap();
+            let entries = cpuid.as_mut_slice();
+            entries[0] = kvm_cpuid_entry2 {
+                function: 0x7,
+                edx: OTHER_EDX | AMX_FEATURES_EDX,
+                ..Default::default()
+            };
+            entries[1] = kvm_cpuid_entry2 {
+                function: 0x7,
+                index: 1,
+                eax: OTHER_EAX | (1 << 21),
+                edx: 1 << 8,
+                ..Default::default()
+            };
+            entries[2] = kvm_cpuid_entry2 {
+                function: 0xD,
+                eax: OTHER_XCR0 | xtile,
+                ebx: size,
+                ecx: size,
+                ..Default::default()
+            };
+            entries[3] = kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 2,
+                eax: 256,
+                ebx: 576,
+                ..Default::default()
+            };
+            entries[4] = kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 17,
+                eax: 64,
+                ebx: 832,
+                ..Default::default()
+            };
+            entries[5] = kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 18,
+                eax: 8192,
+                ebx: 896,
+                ..Default::default()
+            };
+            entries[6] = kvm_cpuid_entry2 {
+                function: 0x1D,
+                eax: 1,
+                ..Default::default()
+            };
+            entries[7] = kvm_cpuid_entry2 {
+                function: 0x1E,
+                ebx: 1,
+                ..Default::default()
+            };
+
+            let vm_spec = VmSpec::new(0, 1, false).unwrap();
+            IntelCpuidTransformer {}
+                .process_cpuid(&mut cpuid, &vm_spec)
+                .unwrap();
+            let entries = cpuid.as_slice();
+            assert_eq!((entries[3].eax, entries[3].ebx), (256, 576));
+            if xtile == XFEATURE_MASK_XTILE {
+                assert_eq!(entries[0].edx, OTHER_EDX | AMX_FEATURES_EDX);
+                assert_eq!(entries[1].eax, OTHER_EAX | (1 << 21));
+                assert_eq!(entries[1].edx, 1 << 8);
+                assert_eq!(entries[2].eax, OTHER_XCR0 | xtile);
+                assert_eq!((entries[2].ebx, entries[2].ecx), (size, size));
+                assert_eq!(entries[4].eax, 64);
+                assert_eq!(entries[5].eax, 8192);
+                assert_eq!(entries[6].eax, 1);
+                assert_eq!(entries[7].ebx, 1);
+            } else {
+                assert_eq!(entries[0].edx, OTHER_EDX);
+                assert_eq!(entries[1].eax, OTHER_EAX);
+                assert_eq!(entries[1].edx, 0);
+                assert_eq!(entries[2].eax, OTHER_XCR0);
+                assert_eq!((entries[2].ebx, entries[2].ecx), (832, 832));
+                for entry in &entries[4..] {
+                    assert_eq!((entry.eax, entry.ebx, entry.ecx, entry.edx), (0, 0, 0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_amx_xtilecfg_only_regression() {
+        let mut entries = [
+            kvm_cpuid_entry2 {
+                function: 0x7,
+                edx: 0xafc14410,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                eax: 0x202e7,
+                ecx: 2816,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 2,
+                eax: 256,
+                ebx: 576,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 5,
+                eax: 64,
+                ebx: 1088,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 6,
+                eax: 512,
+                ebx: 1152,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 7,
+                eax: 1024,
+                ebx: 1664,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 9,
+                eax: 8,
+                ebx: 2688,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                index: 17,
+                eax: 64,
+                ebx: 2752,
+                ..Default::default()
+            },
+        ];
+        mask_incomplete_amx(&mut entries);
+        assert_eq!(entries[0].edx, 0xac814410);
+        assert_eq!(entries[1].eax, 0x2e7);
+        assert_eq!(entries[1].ecx, 2696);
+        assert_eq!((entries[7].eax, entries[7].ebx), (0, 0));
+    }
+
+    #[test]
+    fn test_non_amx_cpuid_is_unchanged() {
+        let mut entries = [
+            kvm_cpuid_entry2 {
+                function: 0x7,
+                edx: 1 << 10,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xD,
+                eax: 7,
+                ebx: 576,
+                ecx: 832,
+                ..Default::default()
+            },
+        ];
+        mask_incomplete_amx(&mut entries);
+        assert_eq!(entries[0].edx, 1 << 10);
+        assert_eq!(
+            (entries[1].eax, entries[1].ebx, entries[1].ecx),
+            (7, 576, 832)
+        );
+    }
 
     #[test]
     fn test_update_feature_info_entry() {
