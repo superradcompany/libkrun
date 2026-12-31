@@ -45,6 +45,8 @@ pub struct CustomStreamProxy {
     last_tx_cnt_sent: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
     pending_write: VecDeque<u8>,
+    // Guest shutdown held back until `pending_write` reaches the backend.
+    pending_shutdown: Option<VsockShutdown>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -89,6 +91,7 @@ impl CustomStreamProxy {
             last_tx_cnt_sent: Wrapping(0),
             rx_cnt: Wrapping(0),
             pending_write: VecDeque::new(),
+            pending_shutdown: None,
         })
     }
 
@@ -143,6 +146,14 @@ impl CustomStreamProxy {
         ) && self.tx_cnt != self.last_tx_cnt_sent
     }
 
+    /// Whether the guest stopped receiving while its own bytes are still queued.
+    fn guest_rx_closed(&self) -> bool {
+        matches!(
+            self.pending_shutdown,
+            Some(VsockShutdown::Read | VsockShutdown::Both)
+        )
+    }
+
     // Apply interest changes while the proxy lock still protects its state.
     // Returning a polling update for later application could overwrite a newer
     // pause/resume decision from the guest thread with stale socket interests.
@@ -152,7 +163,7 @@ impl CustomStreamProxy {
             ProxyStatus::Connected => self.connected_poll_events(),
             _ => EventSet::empty(),
         };
-        if self.waiting_rx && !self.uses_notifier() {
+        if (self.waiting_rx || self.guest_rx_closed()) && !self.uses_notifier() {
             events.remove(EventSet::IN);
         }
         self.poll(self.event_pollable(), events);
@@ -326,7 +337,19 @@ impl CustomStreamProxy {
                 Err(err) => return Err(err),
             }
         }
+        if let Some(how) = self.pending_shutdown.take() {
+            // A kick for new guest buffers during the hold did not resume reads.
+            // Resume them, so that the backend's EOF closes the stream.
+            self.waiting_rx = false;
+            self.shutdown_backend(how);
+        }
         Ok(total_written)
+    }
+
+    fn shutdown_backend(&self, how: VsockShutdown) {
+        if let Err(err) = self.backend.shutdown(how) {
+            warn!("error shutting down custom vsock backend: {err}");
+        }
     }
 
     /// Return stream credit only after the host backend has consumed bytes
@@ -528,9 +551,23 @@ impl Proxy for CustomStreamProxy {
             (true, false) => VsockShutdown::Read,
             (false, _) => VsockShutdown::Write,
         };
-        if let Err(err) = self.backend.shutdown(how) {
-            warn!("error shutting down custom vsock backend: {err}");
+        if self.pending_write.is_empty() {
+            self.shutdown_backend(how);
+            return;
         }
+
+        // The guest already sent these bytes, so the backend must accept them
+        // before it sees the shutdown. flush_pending_write applies it.
+        self.pending_shutdown = Some(match self.pending_shutdown {
+            Some(earlier) if earlier != how => VsockShutdown::Both,
+            _ => how,
+        });
+        // A guest that stopped receiving sends no more credit, and queued bytes
+        // are not flushed during a credit wait.
+        if self.guest_rx_closed() && self.status == ProxyStatus::WaitingCreditUpdate {
+            self.status = ProxyStatus::Connected;
+        }
+        self.update_polling();
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -580,6 +617,7 @@ impl Proxy for CustomStreamProxy {
         // Drain through the normal credit/virtqueue path and close only after
         // read returns EOF. If the guest is blocked, keep the proxy for a retry.
         if self.status == ProxyStatus::Connected
+            && !self.guest_rx_closed()
             && evset.intersects(EventSet::IN | EventSet::HANG_UP | EventSet::READ_HANG_UP)
         {
             let (signal_queue, wait_credit) = match self.recv_pkt() {
@@ -631,7 +669,17 @@ impl Proxy for CustomStreamProxy {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::net::Shutdown;
+    #[cfg(unix)]
+    use std::os::fd::{AsRawFd, RawFd};
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
 
     use vm_memory::{Bytes, GuestAddress};
 
@@ -674,6 +722,32 @@ mod tests {
 
         fn shutdown(&self, _how: VsockShutdown) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    struct SocketBackend(UnixStream);
+
+    #[cfg(unix)]
+    impl VsockStreamBackend for SocketBackend {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            (&self.0).read(buf)
+        }
+
+        fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            (&self.0).write(buf)
+        }
+
+        fn shutdown(&self, how: VsockShutdown) -> io::Result<()> {
+            self.0.shutdown(match how {
+                VsockShutdown::Read => Shutdown::Read,
+                VsockShutdown::Write => Shutdown::Write,
+                VsockShutdown::Both => Shutdown::Both,
+            })
+        }
+
+        fn pollable(&self) -> Option<RawFd> {
+            Some(self.0.as_raw_fd())
         }
     }
 
@@ -1086,35 +1160,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drains_hung_up_stream_before_reset() {
-        use std::io::{Read, Write};
-        use std::net::Shutdown;
-        use std::os::fd::{AsRawFd, RawFd};
-        use std::os::unix::net::UnixStream;
-
-        struct SocketBackend(UnixStream);
-
-        impl VsockStreamBackend for SocketBackend {
-            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-                (&self.0).read(buf)
-            }
-
-            fn write(&self, buf: &[u8]) -> io::Result<usize> {
-                (&self.0).write(buf)
-            }
-
-            fn shutdown(&self, how: VsockShutdown) -> io::Result<()> {
-                self.0.shutdown(match how {
-                    VsockShutdown::Read => Shutdown::Read,
-                    VsockShutdown::Write => Shutdown::Write,
-                    VsockShutdown::Both => Shutdown::Both,
-                })
-            }
-
-            fn pollable(&self) -> Option<RawFd> {
-                Some(self.0.as_raw_fd())
-            }
-        }
-
         const DESC: u64 = 0x1000;
         const AVAIL: u64 = 0x2000;
         const USED: u64 = 0x3000;
@@ -1266,6 +1311,121 @@ mod tests {
                         0,
                         "closed proxies must unregister the socket and notifier"
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_shutdown_waits_for_buffered_writes() {
+        const RCV: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV;
+        const SEND: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+
+        for shutdowns in [
+            &[SEND][..],
+            &[RCV | SEND],
+            &[RCV, SEND],
+            &[SEND, RCV | SEND],
+        ] {
+            for waiting_credit in [false, true] {
+                let case = format!("shutdowns {shutdowns:?}, waiting for credit: {waiting_credit}");
+                let half_close = shutdowns == [SEND];
+                let (mut host, backend) = UnixStream::pair().unwrap();
+                host.set_nonblocking(true).unwrap();
+                backend.set_nonblocking(true).unwrap();
+                let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+                let mut proxy = CustomStreamProxy::new(
+                    1,
+                    3,
+                    5000,
+                    4000,
+                    Box::new(SocketBackend(backend)),
+                    VsockNotifier::new().unwrap(),
+                    Arc::new(Epoll::new().unwrap()),
+                    mem.clone(),
+                    Arc::new(Mutex::new(VirtQueue::new(8))),
+                    Arc::new(Mutex::new(MuxerRxQ::new())),
+                )
+                .unwrap();
+                configure_rx(&mut proxy, 8);
+                // Keep credit updates in the control queue, so that only stream
+                // data can take the guest's receive buffers.
+                proxy.rxq.lock().unwrap().push(MuxerRx::Reset {
+                    local_port: 1,
+                    peer_port: 1,
+                    fwd_cnt: 0,
+                });
+
+                // More than the host socket takes at once.
+                let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+                proxy.pending_write.extend(&payload);
+                proxy.flush_pending_write().unwrap();
+                assert!(!proxy.pending_write.is_empty(), "{case}");
+                if waiting_credit {
+                    proxy.status = ProxyStatus::WaitingCreditUpdate;
+                }
+                // The guest ran out of receive buffers before it stopped receiving.
+                proxy.waiting_rx = !half_close && !waiting_credit;
+                proxy.update_polling();
+
+                for flags in shutdowns {
+                    let mut pkt = tx_packet(&mem, 0, &[]);
+                    pkt.set_flags(*flags);
+                    proxy.shutdown(&pkt);
+                }
+                if half_close && waiting_credit {
+                    // A half-closed guest still reads, and returns credit.
+                    let mut credit = tx_packet(&mem, 0, &[]);
+                    credit.set_buf_alloc(65536);
+                    proxy.update_peer_credit(&credit);
+                }
+                let mut events = vec![EpollEvent::new(EventSet::empty(), 0); 2];
+                if !half_close {
+                    // Host data for a guest that stopped receiving must neither
+                    // reach it nor keep waking the proxy, even when the guest
+                    // returns receive buffers.
+                    host.write_all(b"unwanted").unwrap();
+                    assert_eq!(proxy.epoll.wait(2, 0, &mut events).unwrap(), 0, "{case}");
+                    proxy.process_event(EventSet::IN);
+                    assert_eq!(used_count(&proxy), 0, "{case}");
+                }
+
+                let mut received = Vec::new();
+                let mut chunk = vec![0u8; 64 * 1024];
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{case}: no EOF after {} of {} bytes",
+                        received.len(),
+                        payload.len()
+                    );
+                    let count = proxy.epoll.wait(2, 1, &mut events).unwrap();
+                    for event in &events[..count] {
+                        proxy.process_event(event.event_set());
+                    }
+                    match host.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => received.extend_from_slice(&chunk[..count]),
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(err) => panic!("{case}: {err}"),
+                    }
+                }
+                assert!(received == payload, "{case}: {} bytes", received.len());
+
+                if half_close {
+                    host.write_all(b"reply").unwrap();
+                }
+                while proxy.epoll.wait(2, 100, &mut events).unwrap() > 0 {
+                    proxy.process_event(events[0].event_set());
+                }
+                if half_close {
+                    assert_eq!(proxy.status, ProxyStatus::Connected, "{case}");
+                    assert_eq!(used_count(&proxy), 1, "{case}");
+                    assert_eq!(rx_packet(&proxy, 0).payload().unwrap(), b"reply", "{case}");
+                } else {
+                    assert_eq!(proxy.status, ProxyStatus::Closed, "{case}");
                 }
             }
         }
